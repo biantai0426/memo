@@ -21,34 +21,37 @@ import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import java.io.File
-import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class StealthCameraService : Service() {
 
-    enum class RecordState {
-        IDLE,
-        STARTING,
-        RECORDING,
-        STOPPING
-    }
+    enum class RecordState { IDLE, STARTING, RECORDING, STOPPING }
 
     companion object {
         const val ACTION_START_STANDBY = "ACTION_START_STANDBY"
         const val ACTION_START_RECORDING = "ACTION_START_RECORDING"
         const val ACTION_STOP_RECORDING = "ACTION_STOP_RECORDING"
         const val ACTION_SWITCH_CAMERA = "ACTION_SWITCH_CAMERA"
+        const val ACTION_APPLY_CONFIG = "ACTION_APPLY_CONFIG"
+        const val EXTRA_PASSWORD = "extra_password"
+
         const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "stealth_camera_channel"
         private const val TAG = "StealthService"
 
-        @Volatile
-        var latestJpeg: ByteArray? = null
+        @Volatile var latestJpeg: ByteArray? = null
+        @Volatile var currentRecordState: RecordState = RecordState.IDLE
 
-        @Volatile
-        var currentRecordState: RecordState = RecordState.IDLE
+        /** 暗号化パスワード。スタンバイ開始時に受け取りメモリ保持。端末には保存しない。 */
+        @Volatile var encryptionPassword: String? = null
+
+        /** 現在の録画設定(状態取得用) */
+        @Volatile var curW: Int = 0
+        @Volatile var curH: Int = 0
+        @Volatile var curFps: Int = 0
     }
 
     private var cameraDevice: CameraDevice? = null
@@ -57,12 +60,19 @@ class StealthCameraService : Service() {
     private var mediaRecorder: MediaRecorder? = null
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
+    private val encryptExecutor = Executors.newSingleThreadExecutor()
 
     private var webServer: EmbeddedServer? = null
-
-    private var currentVideoFile: File? = null
-
     private var isFrontCamera = false
+
+    // セッション/セグメント管理
+    private var sessionId: String = ""
+    private var plainIndex: Int = 0            // 次に作る平文ファイルの連番
+    private var currentPlainFile: File? = null // いま録画中の平文ファイル
+    private var pendingStartRecording = false
+
+    private val tmpDir: File get() = File(filesDir, "rec_tmp").apply { if (!exists()) mkdirs() }
+    private val vaultDir: File get() = File(filesDir, "vault").apply { if (!exists()) mkdirs() }
 
     override fun onCreate() {
         super.onCreate()
@@ -71,26 +81,23 @@ class StealthCameraService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // どのactionでも、サービスが前面に居ないとクラッシュするので必ず前面化
+        startForeground(NOTIFICATION_ID, createNotification("システム 待機中..."))
+
         when (intent?.action) {
             ACTION_START_STANDBY -> {
-                val notification = createNotification("システム 待機中...")
-                startForeground(NOTIFICATION_ID, notification)
-                openCamera(isFrontCamera)
-
+                intent.getStringExtra(EXTRA_PASSWORD)?.let { if (it.isNotEmpty()) encryptionPassword = it }
+                isFrontCamera = Prefs.isFrontCamera(applicationContext)
+                if (cameraDevice == null) openCamera(isFrontCamera)
                 if (webServer == null) {
                     webServer = EmbeddedServer(applicationContext)
                     webServer?.start()
                 }
             }
-            ACTION_START_RECORDING -> {
-                startRecording()
-            }
-            ACTION_STOP_RECORDING -> {
-                stopRecording()
-            }
-            ACTION_SWITCH_CAMERA -> {
-                switchCamera()
-            }
+            ACTION_START_RECORDING -> startRecording()
+            ACTION_STOP_RECORDING -> stopRecording()
+            ACTION_SWITCH_CAMERA -> switchCamera()
+            ACTION_APPLY_CONFIG -> applyConfigChange()
         }
         return START_STICKY
     }
@@ -100,6 +107,7 @@ class StealthCameraService : Service() {
         webServer?.stop()
         closeCamera()
         stopBackgroundThread()
+        encryptExecutor.shutdown()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -122,16 +130,11 @@ class StealthCameraService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "システムサービス",
-                NotificationManager.IMPORTANCE_MIN
-            ).apply {
+            val channel = NotificationChannel(CHANNEL_ID, "システムサービス", NotificationManager.IMPORTANCE_MIN).apply {
                 description = "バックグラウンドで動作するために必要な通知です。"
                 setShowBadge(false)
             }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
@@ -148,170 +151,196 @@ class StealthCameraService : Service() {
     private fun switchCamera() {
         if (currentRecordState != RecordState.IDLE) return
         isFrontCamera = !isFrontCamera
+        Prefs.setFrontCamera(applicationContext, isFrontCamera)
         closeCamera()
         openCamera(isFrontCamera)
+    }
+
+    /** 録画中に解像度/fpsが変わったとき: いったん止めて新セッションで録り直す(=区切り)。 */
+    private fun applyConfigChange() {
+        if (currentRecordState == RecordState.RECORDING) {
+            stopRecording()
+            // stopRecording は非同期でプレビューへ戻るので、少し待って再開
+            backgroundHandler?.postDelayed({ startRecording() }, 800)
+        }
+    }
+
+    private fun resolveConfig(): Triple<Int, Int, Int> {
+        var w = Prefs.getRecWidth(applicationContext)
+        var h = Prefs.getRecHeight(applicationContext)
+        var fps = Prefs.getRecFps(applicationContext)
+        if (w <= 0 || h <= 0 || fps <= 0) {
+            val max = CameraCaps.maxCap(applicationContext, isFrontCamera)
+            if (max != null) {
+                w = max.width; h = max.height; fps = max.fpsList.maxOrNull() ?: 30
+                Prefs.setRecConfig(applicationContext, w, h, fps)
+            } else {
+                w = 1920; h = 1080; fps = 30
+            }
+        }
+        return Triple(w, h, fps)
     }
 
     @Synchronized
     private fun startRecording() {
         if (currentRecordState != RecordState.IDLE) {
-            Log.w(TAG, "startRecording ignored: state is $currentRecordState")
+            Log.w(TAG, "startRecording ignored: state=$currentRecordState")
             return
         }
-        currentRecordState = RecordState.STARTING
-
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Log.e(TAG, "RECORD_AUDIO permission missing")
-            currentRecordState = RecordState.IDLE
+            return
+        }
+        val pw = encryptionPassword
+        if (pw.isNullOrEmpty()) {
+            Log.e(TAG, "no encryption password; cannot record")
+            return
+        }
+        // カメラ未オープンなら開いてから録画(デッドロック対策)
+        if (cameraDevice == null) {
+            pendingStartRecording = true
+            openCamera(isFrontCamera)
             return
         }
 
+        currentRecordState = RecordState.STARTING
         try {
-            val dir = File(filesDir, "vault")
-            if (!dir.exists()) dir.mkdirs()
+            val (w, h, fps) = resolveConfig()
+            curW = w; curH = h; curFps = fps
+            val bitrate = (w.toLong() * h * fps * 0.12).toInt().coerceIn(2_000_000, 40_000_000)
 
-            val sdf = SimpleDateFormat("HHmmss", Locale.getDefault())
-            val timeString = sdf.format(Date())
-            val fileName = "$timeString.dat"
-            currentVideoFile = File(dir, fileName)
+            sessionId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            plainIndex = 0
+            val first = newPlainFile()
+            currentPlainFile = first
 
-            mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(this)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
-            }
+            mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this)
+            else @Suppress("DEPRECATION") MediaRecorder()
 
             mediaRecorder?.apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setVideoSource(MediaRecorder.VideoSource.SURFACE)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setOutputFile(currentVideoFile!!.absolutePath)
-                setVideoEncodingBitRate(5000000)
-                setVideoFrameRate(30)
-                setVideoSize(640, 480)
+                setOutputFile(first.absolutePath)
+                setVideoEncodingBitRate(bitrate)
+                setVideoFrameRate(fps)
+                setVideoSize(w, h)
                 setVideoEncoder(MediaRecorder.VideoEncoder.H264)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-
-                val rotation = if (isFrontCamera) 270 else 90
-                setOrientationHint(rotation)
-
+                setAudioEncodingBitRate(128_000)
+                setAudioSamplingRate(44_100)
+                setOrientationHint(if (isFrontCamera) 270 else 90)
+                // 15秒ぶんのサイズでロールオーバー(=シームレス区切り)
+                val segSec = Prefs.getSegmentSec(applicationContext)
+                val maxBytes = ((bitrate + 128_000).toLong() / 8L) * segSec
+                setMaxFileSize(maxBytes.coerceAtLeast(512 * 1024))
+                setOnInfoListener { _, what, _ -> onRecorderInfo(what) }
                 prepare()
             }
 
             startCaptureSession(includeRecording = true)
-
         } catch (e: Exception) {
             Log.e(TAG, "Failed to startRecording", e)
-            mediaRecorder?.release()
-            mediaRecorder = null
-            currentVideoFile = null
+            releaseRecorder()
+            currentPlainFile = null
             currentRecordState = RecordState.IDLE
+        }
+    }
+
+    private fun onRecorderInfo(what: Int) {
+        when (what) {
+            MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED -> {
+                // 直前のファイルが完結 → 暗号化して平文削除
+                val done = currentPlainFile
+                val armed = nextArmedFile
+                if (done != null) encryptAndRemove(done)
+                currentPlainFile = armed
+                nextArmedFile = null
+                armNextFile()
+            }
+            MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_APPROACHING -> {
+                armNextFile()
+            }
+        }
+    }
+
+    private var nextArmedFile: File? = null
+
+    private fun armNextFile() {
+        if (nextArmedFile != null) return
+        try {
+            val next = newPlainFile()
+            mediaRecorder?.setNextOutputFile(next)
+            nextArmedFile = next
+        } catch (e: Exception) {
+            Log.w(TAG, "armNextFile failed", e)
+        }
+    }
+
+    private fun newPlainFile(): File = File(tmpDir, "${sessionId}__${plainIndex.toString().padStart(4, '0')}.mp4").also { plainIndex++ }
+
+    private fun encryptAndRemove(plain: File) {
+        val pw = encryptionPassword ?: return
+        val name = plain.name.removeSuffix(".mp4") + ".dat"
+        val out = File(vaultDir, name)
+        encryptExecutor.execute {
+            try {
+                if (plain.exists() && plain.length() > 0L) {
+                    Crypto.encryptFile(plain, out, pw)
+                    Log.d(TAG, "encrypted ${out.name} (${out.length()} bytes)")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "encrypt failed for ${plain.name}", e)
+            } finally {
+                if (plain.exists()) plain.delete()
+            }
         }
     }
 
     @Synchronized
     private fun stopRecording() {
         if (currentRecordState != RecordState.RECORDING) {
-            Log.w(TAG, "stopRecording ignored: state is $currentRecordState")
+            Log.w(TAG, "stopRecording ignored: state=$currentRecordState")
             return
         }
         currentRecordState = RecordState.STOPPING
-
         backgroundHandler?.post {
             try {
-                // 1. カメラからの新規フレーム流入を遮断
-                try {
-                    captureSession?.stopRepeating()
-                } catch (e: Exception) {
-                    Log.w(TAG, "stopRepeating failed", e)
+                try { captureSession?.stopRepeating() } catch (e: Exception) { Log.w(TAG, "stopRepeating", e) }
+                Thread.sleep(120)
+                val last = currentPlainFile
+                try { mediaRecorder?.stop() } catch (e: RuntimeException) {
+                    Log.e(TAG, "recorder.stop failed", e); last?.delete()
                 }
+                releaseRecorder()
+                // 最後のセグメントを暗号化
+                if (last != null) encryptAndRemove(last)
+                currentPlainFile = null
+                nextArmedFile = null
 
-                // 2. バッファ書き出しの猶予
-                Thread.sleep(100)
-
-                // 3. MediaRecorderを正常停止（moovアトムの書き込み完了）
-                try {
-                    mediaRecorder?.stop()
-                } catch (e: RuntimeException) {
-                    Log.e(TAG, "mediaRecorder.stop failed", e)
-                    currentVideoFile?.delete()
-                }
-
-                try {
-                    mediaRecorder?.reset()
-                    mediaRecorder?.release()
-                } catch (e: Exception) {
-                    Log.w(TAG, "mediaRecorder release error", e)
-                } finally {
-                    mediaRecorder = null
-                }
-
-                // 4. ファイルクローズ後に先頭256バイトを暗号化
-                val savedFile = currentVideoFile
-                if (savedFile != null && savedFile.exists() && savedFile.length() > 0L) {
-                    encryptFileHeader(savedFile)
-                    Log.d(TAG, "Recording saved and encrypted: ${savedFile.name} (${savedFile.length()} bytes)")
-                }
-                currentVideoFile = null
-
-                // 5. プレビュー単独セッションに復帰
-                if (cameraDevice != null) {
-                    startCaptureSession(includeRecording = false)
-                } else {
-                    currentRecordState = RecordState.IDLE
-                }
-
+                if (cameraDevice != null) startCaptureSession(includeRecording = false)
+                else currentRecordState = RecordState.IDLE
             } catch (e: Exception) {
-                Log.e(TAG, "Error in stopRecording sequence", e)
+                Log.e(TAG, "stopRecording error", e)
                 currentRecordState = RecordState.IDLE
             }
         }
     }
 
-    private fun encryptFileHeader(file: File) {
-        if (!file.exists() || file.length() == 0L) return
-        try {
-            RandomAccessFile(file, "rw").use { raf ->
-                val headerSize = 256.coerceAtMost(raf.length().toInt())
-                val buffer = ByteArray(headerSize)
-                raf.readFully(buffer)
-
-                val xorKey = 0xAA.toByte()
-                for (i in 0 until headerSize) {
-                    buffer[i] = (buffer[i].toInt() xor xorKey.toInt()).toByte()
-                }
-
-                raf.seek(0)
-                raf.write(buffer)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "encryptFileHeader failed", e)
-        }
+    private fun releaseRecorder() {
+        try { mediaRecorder?.reset() } catch (e: Exception) {}
+        try { mediaRecorder?.release() } catch (e: Exception) {}
+        mediaRecorder = null
     }
 
     @SuppressLint("MissingPermission")
     private fun openCamera(useFront: Boolean = false) {
         val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         try {
-            var targetCameraId: String? = null
-            for (cameraId in manager.cameraIdList) {
-                val chars = manager.getCameraCharacteristics(cameraId)
-                val facing = chars.get(CameraCharacteristics.LENS_FACING)
-                val targetFacing = if (useFront) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-                if (facing == targetFacing) {
-                    targetCameraId = cameraId
-                    break
-                }
-            }
-
-            val finalCameraId = targetCameraId ?: manager.cameraIdList[0]
-
+            val targetId = CameraCaps.cameraId(applicationContext, useFront) ?: manager.cameraIdList.firstOrNull() ?: return
             if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
 
-            if (imageReader != null) {
-                imageReader?.close()
-            }
+            imageReader?.close()
             imageReader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2).apply {
                 setOnImageAvailableListener({ reader ->
                     val image = reader.acquireLatestImage()
@@ -325,13 +354,13 @@ class StealthCameraService : Service() {
                 }, backgroundHandler)
             }
 
-            manager.openCamera(finalCameraId, object : CameraDevice.StateCallback() {
+            manager.openCamera(targetId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
                     startCaptureSession(includeRecording = false)
                 }
-                override fun onDisconnected(camera: CameraDevice) { camera.close() }
-                override fun onError(camera: CameraDevice, error: Int) { camera.close() }
+                override fun onDisconnected(camera: CameraDevice) { camera.close(); cameraDevice = null }
+                override fun onError(camera: CameraDevice, error: Int) { camera.close(); cameraDevice = null }
             }, backgroundHandler)
         } catch (e: CameraAccessException) {
             e.printStackTrace()
@@ -339,69 +368,59 @@ class StealthCameraService : Service() {
     }
 
     private fun startCaptureSession(includeRecording: Boolean) {
-        cameraDevice?.let { camera ->
-            captureSession?.close()
-            captureSession = null
+        val camera = cameraDevice ?: run { currentRecordState = RecordState.IDLE; return }
+        captureSession?.close()
+        captureSession = null
+        try {
+            val template = if (includeRecording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            val requestBuilder = camera.createCaptureRequest(template)
+            requestBuilder.set(CaptureRequest.JPEG_ORIENTATION, if (isFrontCamera) 270 else 90)
 
-            try {
-                val template = if (includeRecording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
-                val requestBuilder = camera.createCaptureRequest(template)
+            val surfaces = mutableListOf<android.view.Surface>()
+            imageReader?.surface?.let { requestBuilder.addTarget(it); surfaces.add(it) }
+            if (includeRecording && mediaRecorder != null) {
+                val recordSurface = mediaRecorder!!.surface
+                requestBuilder.addTarget(recordSurface); surfaces.add(recordSurface)
+            }
 
-                val rotation = if (isFrontCamera) 270 else 90
-                requestBuilder.set(CaptureRequest.JPEG_ORIENTATION, rotation)
-
-                val surfaces = mutableListOf<android.view.Surface>()
-
-                imageReader?.surface?.let {
-                    requestBuilder.addTarget(it)
-                    surfaces.add(it)
-                }
-
-                if (includeRecording && mediaRecorder != null) {
-                    val recordSurface = mediaRecorder!!.surface
-                    requestBuilder.addTarget(recordSurface)
-                    surfaces.add(recordSurface)
-                }
-
-                camera.createCaptureSession(
-                    surfaces,
-                    object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(session: CameraCaptureSession) {
-                            captureSession = session
-                            try {
-                                session.setRepeatingRequest(requestBuilder.build(), null, backgroundHandler)
-
-                                if (includeRecording) {
-                                    mediaRecorder?.start()
-                                    currentRecordState = RecordState.RECORDING
-                                    Log.d(TAG, "Recording started successfully")
-                                } else {
-                                    currentRecordState = RecordState.IDLE
-                                }
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Failed in onConfigured", e)
-                                currentRecordState = RecordState.IDLE
+            camera.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    captureSession = session
+                    try {
+                        session.setRepeatingRequest(requestBuilder.build(), null, backgroundHandler)
+                        if (includeRecording) {
+                            mediaRecorder?.start()
+                            currentRecordState = RecordState.RECORDING
+                            nextArmedFile = null
+                            armNextFile() // 次セグメントを先に予約
+                            Log.d(TAG, "Recording started: ${curW}x${curH}@${curFps}")
+                        } else {
+                            currentRecordState = RecordState.IDLE
+                            // スタンバイ前に録画要求があった場合はここで実行
+                            if (pendingStartRecording) {
+                                pendingStartRecording = false
+                                backgroundHandler?.post { startRecording() }
                             }
                         }
-                        override fun onConfigureFailed(session: CameraCaptureSession) {
-                            Log.e(TAG, "Configure failed")
-                            currentRecordState = RecordState.IDLE
-                        }
-                    }, backgroundHandler
-                )
-            } catch (e: CameraAccessException) {
-                Log.e(TAG, "startCaptureSession error", e)
-                currentRecordState = RecordState.IDLE
-            }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "onConfigured error", e)
+                        currentRecordState = RecordState.IDLE
+                    }
+                }
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    Log.e(TAG, "Configure failed")
+                    currentRecordState = RecordState.IDLE
+                }
+            }, backgroundHandler)
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "startCaptureSession error", e)
+            currentRecordState = RecordState.IDLE
         }
     }
 
     private fun closeCamera() {
-        captureSession?.close()
-        captureSession = null
-        cameraDevice?.close()
-        cameraDevice = null
-        imageReader?.close()
-        imageReader = null
+        captureSession?.close(); captureSession = null
+        cameraDevice?.close(); cameraDevice = null
+        imageReader?.close(); imageReader = null
     }
 }
