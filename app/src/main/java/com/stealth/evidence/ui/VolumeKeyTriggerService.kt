@@ -51,17 +51,22 @@ class VolumeKeyTriggerService : AccessibilityService() {
     }
 
     private fun startCameraService() {
-        val intent = Intent(this, StealthCameraService::class.java)
+        // 録画「開始」を正しいアクションで通知（nullアクションや停止ではない）
+        sendAction(StealthCameraService.ACTION_START_RECORDING)
+    }
+
+    private fun stopCameraService() {
+        // サービス自体は止めず（＝ファイルを壊さず）録画「停止」だけ通知
+        sendAction(StealthCameraService.ACTION_STOP_RECORDING)
+    }
+
+    private fun sendAction(action: String) {
+        val intent = Intent(this, StealthCameraService::class.java).apply { this.action = action }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
             startService(intent)
         }
-    }
-
-    private fun stopCameraService() {
-        val intent = Intent(this, StealthCameraService::class.java)
-        stopService(intent)
     }
 
     private fun vibrate(times: Int) {

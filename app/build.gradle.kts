@@ -47,22 +47,10 @@ android {
 }
 
 dependencies {
-    implementation("org.nanohttpd:nanohttpd:2.3.1")
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
-
-    // Lifecycle (LifecycleService用)
-    implementation("androidx.lifecycle:lifecycle-service:2.6.2")
-
-    // CameraX
-    val cameraxVersion = "1.3.1"
-    implementation("androidx.camera:camera-core:$cameraxVersion")
-    implementation("androidx.camera:camera-camera2:$cameraxVersion")
-    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
-    implementation("androidx.camera:camera-video:$cameraxVersion")
-    implementation("androidx.camera:camera-view:$cameraxVersion")
 
     // Ktor (Embedded HTTP Server)
     val ktorVersion = "2.3.7"
@@ -72,6 +60,6 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
-    // 追加：OkHttp (HTTPクライアント通信用)
+    // OkHttp (HTTPクライアント通信用)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

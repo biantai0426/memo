@@ -17,7 +17,6 @@ import com.stealth.evidence.R
 class MainActivity : AppCompatActivity() {
 
     private val PERMISSIONS_REQUEST_CODE = 100
-    private val SECRET_PASSWORD = "9999"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,7 +65,7 @@ class MainActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton("OK") { _, _ ->
                 val password = input.text.toString()
-                if (password == SECRET_PASSWORD) {
+                if (password == Prefs.getSecretCode(this)) {
                     startActivity(Intent(this, SecretMenuActivity::class.java))
                 } else {
                     Toast.makeText(this, "認証失敗", Toast.LENGTH_SHORT).show()
