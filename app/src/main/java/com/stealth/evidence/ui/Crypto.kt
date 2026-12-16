@@ -27,11 +27,43 @@ object Crypto {
     private const val KEY_BITS = 256
     private const val BUF = 64 * 1024
 
-    private fun deriveKey(password: String, salt: ByteArray): SecretKey {
+    const val SALT_LEN_PUBLIC = SALT_LEN
+
+    /** PBKDF2で鍵を導出。録画中は1回だけ呼んで使い回す(重いPBKDF2のCPUスパイクを無くすため)。 */
+    fun deriveKey(password: String, salt: ByteArray): SecretKey {
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         val spec = PBEKeySpec(password.toCharArray(), salt, ITERATIONS, KEY_BITS)
         val keyBytes = factory.generateSecret(spec).encoded
         return SecretKeySpec(keyBytes, "AES")
+    }
+
+    fun randomSalt(): ByteArray = ByteArray(SALT_LEN).also { SecureRandom().nextBytes(it) }
+
+    /**
+     * 導出済みの鍵とsaltで暗号化(録画のホットパス用)。IVはファイルごとにランダム。
+     * 形式は encryptFile と完全互換(ヘッダに salt と iv を書くので復号側は変更不要)。
+     */
+    fun encryptFileWithKey(src: File, dst: File, key: SecretKey, salt: ByteArray) {
+        val iv = ByteArray(IV_LEN).also { SecureRandom().nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, IvParameterSpec(iv))
+        dst.outputStream().buffered().use { out ->
+            out.write(MAGIC)
+            out.write(VERSION)
+            out.write(salt)
+            out.write(iv)
+            src.inputStream().buffered().use { inp ->
+                val buf = ByteArray(BUF)
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    val enc = cipher.update(buf, 0, n)
+                    if (enc != null && enc.isNotEmpty()) out.write(enc)
+                }
+                val fin = cipher.doFinal()
+                if (fin != null && fin.isNotEmpty()) out.write(fin)
+            }
+        }
     }
 
     /** src(平文) を dst(.dat) に暗号化して書き出す。例外は呼び出し側に投げる。 */

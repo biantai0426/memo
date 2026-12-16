@@ -62,6 +62,12 @@ class StealthCameraService : Service() {
     private var backgroundHandler: Handler? = null
     private val encryptExecutor = Executors.newSingleThreadExecutor()
 
+    // 録画中に1回だけ導出する鍵(暗号化のホットパス用)
+    private var sessionKey: javax.crypto.SecretKey? = null
+    private var sessionSalt: ByteArray? = null
+    // プレビュー単発キャプチャの同時実行を1枚に制限(カメラ=録画を絶対にブロックしないため)
+    private val previewInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private var webServer: EmbeddedServer? = null
     private var isFrontCamera = false
 
@@ -205,6 +211,11 @@ class StealthCameraService : Service() {
 
         currentRecordState = RecordState.STARTING
         try {
+            // 鍵はこの録画で1回だけ導出して使い回す(セグメントごとのPBKDF2スパイクを無くす)
+            val salt = Crypto.randomSalt()
+            sessionSalt = salt
+            sessionKey = try { Crypto.deriveKey(pw, salt) } catch (e: Exception) { null }
+
             sessionId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             plainIndex = 0
             val first = newPlainFile()
@@ -319,10 +330,13 @@ class StealthCameraService : Service() {
         val pw = encryptionPassword ?: return
         val name = plain.name.removeSuffix(".mp4") + ".dat"
         val out = File(vaultDir, name)
+        val key = sessionKey
+        val salt = sessionSalt
         encryptExecutor.execute {
             try {
                 if (plain.exists() && plain.length() > 0L) {
-                    Crypto.encryptFile(plain, out, pw)
+                    if (key != null && salt != null) Crypto.encryptFileWithKey(plain, out, key, salt)
+                    else Crypto.encryptFile(plain, out, pw)
                     Log.d(TAG, "encrypted ${out.name} (${out.length()} bytes)")
                 }
             } catch (e: Exception) {
@@ -380,14 +394,19 @@ class StealthCameraService : Service() {
             imageReader?.close()
             imageReader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 4).apply {
                 setOnImageAvailableListener({ reader ->
-                    val image = reader.acquireLatestImage()
-                    if (image != null) {
-                        val buffer = image.planes[0].buffer
-                        val bytes = ByteArray(buffer.remaining())
-                        buffer.get(bytes)
-                        latestJpeg = bytes
+                    // たまった分は全部ドレインして最新だけ保持(詰まらせない)
+                    var image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
+                    while (image != null) {
+                        try {
+                            val buffer = image.planes[0].buffer
+                            val bytes = ByteArray(buffer.remaining())
+                            buffer.get(bytes)
+                            latestJpeg = bytes
+                        } catch (_: Exception) {}
                         image.close()
+                        image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
                     }
+                    previewInFlight.set(false)
                 }, backgroundHandler)
             }
 
@@ -471,6 +490,7 @@ class StealthCameraService : Service() {
     private fun startPreviewSnapshots(session: CameraCaptureSession, camera: CameraDevice) {
         val ir = imageReader ?: return
         previewSnapshotActive = true
+        previewInFlight.set(false)
         val req = try {
             camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 set(CaptureRequest.JPEG_ORIENTATION, if (isFrontCamera) 270 else 90)
@@ -479,10 +499,19 @@ class StealthCameraService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "preview request build failed", e); return
         }
+        val cb = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: android.hardware.camera2.CaptureFailure) {
+                previewInFlight.set(false)
+            }
+        }
         val loop = object : Runnable {
             override fun run() {
                 if (!previewSnapshotActive || currentRecordState != RecordState.RECORDING) return
-                try { session.capture(req, null, backgroundHandler) } catch (_: Exception) { /* 録画とは無関係 */ }
+                // 同時に飛ばすプレビューは最大1枚。詰まってる間はスキップ(録画は無関係に進む)
+                if (previewInFlight.compareAndSet(false, true)) {
+                    try { session.capture(req, cb, backgroundHandler) }
+                    catch (e: Exception) { previewInFlight.set(false) }
+                }
                 backgroundHandler?.postDelayed(this, 300L)
             }
         }
