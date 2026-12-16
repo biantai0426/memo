@@ -90,55 +90,31 @@ class SecretMenuActivity : AppCompatActivity() {
 
     // --- 設定ダイアログ(画質/fps/区切り/認証/パスコード) ---
     private fun showSettingsDialog() {
-        val front = Prefs.isFrontCamera(this)
-        val caps = CameraCaps.list(this, front)
-
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 24)
         }
         fun label(t: String) = TextView(this).apply { text = t; setPadding(0, 24, 0, 4) }
 
-        // 解像度
-        root.addView(label("解像度" + if (front) "（前面）" else "（背面）"))
-        val resSpinner = Spinner(this)
-        val resLabels = caps.map { "${it.width} x ${it.height}" }
-        resSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, resLabels).also {
+        // 画質プリセット(内/外カメ別、対応するものだけ表示。4K/1080p/720p、既定720p)
+        val frontPresets = CameraCaps.supportedPresets(this, true)
+        val backPresets = CameraCaps.supportedPresets(this, false)
+
+        root.addView(label("画質（前面カメラ）"))
+        val frontSpinner = Spinner(this)
+        frontSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, frontPresets.map { it.label }).also {
             it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
-        root.addView(resSpinner)
+        frontSpinner.setSelection(frontPresets.indexOfFirst { it.key == Prefs.getPreset(this, true) }.coerceAtLeast(0))
+        root.addView(frontSpinner)
 
-        // fps
-        root.addView(label("fps"))
-        val fpsSpinner = Spinner(this)
-        root.addView(fpsSpinner)
-
-        fun refreshFps(resPos: Int, preselectFps: Int?) {
-            val list = caps.getOrNull(resPos)?.fpsList ?: listOf(30)
-            fpsSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, list.map { it.toString() }).also {
-                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
-            val idx = preselectFps?.let { list.indexOf(it) } ?: -1
-            fpsSpinner.setSelection(if (idx >= 0) idx else list.size - 1)
+        root.addView(label("画質（背面カメラ）"))
+        val backSpinner = Spinner(this)
+        backSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, backPresets.map { it.label }).also {
+            it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
-
-        // 現在値で初期選択
-        val curW = Prefs.getRecWidth(this); val curH = Prefs.getRecHeight(this); val curFps = Prefs.getRecFps(this)
-        val curResIdx = caps.indexOfFirst { it.width == curW && it.height == curH }.let { if (it >= 0) it else 0 }
-        resSpinner.setSelection(curResIdx)
-        refreshFps(curResIdx, if (curFps > 0) curFps else null)
-        resSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, position: Int, id: Long) = refreshFps(position, null)
-            override fun onNothingSelected(p: AdapterView<*>?) {}
-        }
-
-        // 区切り秒数
-        root.addView(label("区切り(秒) ※平文露出を抑える単位"))
-        val segInput = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(Prefs.getSegmentSec(this@SecretMenuActivity).toString())
-        }
-        root.addView(segInput)
+        backSpinner.setSelection(backPresets.indexOfFirst { it.key == Prefs.getPreset(this, false) }.coerceAtLeast(0))
+        root.addView(backSpinner)
 
         // 認証
         val authCheck = CheckBox(this).apply {
@@ -172,11 +148,8 @@ class SecretMenuActivity : AppCompatActivity() {
             .setTitle("設定")
             .setView(scroll)
             .setPositiveButton("保存") { _, _ ->
-                val resPos = resSpinner.selectedItemPosition
-                val cap = caps.getOrNull(resPos)
-                val fpsVal = (fpsSpinner.selectedItem as? String)?.toIntOrNull()
-                if (cap != null && fpsVal != null) Prefs.setRecConfig(this, cap.width, cap.height, fpsVal)
-                segInput.text.toString().toIntOrNull()?.let { Prefs.setSegmentSec(this, it) }
+                frontPresets.getOrNull(frontSpinner.selectedItemPosition)?.let { Prefs.setPreset(this, true, it.key) }
+                backPresets.getOrNull(backSpinner.selectedItemPosition)?.let { Prefs.setPreset(this, false, it.key) }
 
                 Prefs.setAuthEnabled(this, authCheck.isChecked)
                 Prefs.setAuth(this, userInput.text.toString().ifEmpty { "admin" }, passInput.text.toString())

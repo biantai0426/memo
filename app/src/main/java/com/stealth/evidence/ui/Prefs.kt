@@ -39,6 +39,13 @@ object Prefs {
         sp(ctx).edit().putInt(KEY_REC_W, w).putInt(KEY_REC_H, h).putInt(KEY_REC_FPS, fps).apply()
     }
 
+    // --- 画質プリセット(内/外カメ別。4k / 1080p / 720p。デフォルト720p) ---
+    fun getPreset(ctx: Context, front: Boolean): String =
+        sp(ctx).getString(if (front) "rec_preset_front" else "rec_preset_back", "720p") ?: "720p"
+    fun setPreset(ctx: Context, front: Boolean, preset: String) {
+        sp(ctx).edit().putString(if (front) "rec_preset_front" else "rec_preset_back", preset).apply()
+    }
+
     fun isFrontCamera(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_CAMERA_FRONT, false)
     fun setFrontCamera(ctx: Context, front: Boolean) {
         sp(ctx).edit().putBoolean(KEY_CAMERA_FRONT, front).apply()

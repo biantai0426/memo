@@ -172,19 +172,9 @@ class StealthCameraService : Service() {
     }
 
     private fun resolveConfig(): Triple<Int, Int, Int> {
-        var w = Prefs.getRecWidth(applicationContext)
-        var h = Prefs.getRecHeight(applicationContext)
-        var fps = Prefs.getRecFps(applicationContext)
-        if (w <= 0 || h <= 0 || fps <= 0) {
-            val max = CameraCaps.maxCap(applicationContext, isFrontCamera)
-            if (max != null) {
-                w = max.width; h = max.height; fps = max.fpsList.maxOrNull() ?: 30
-                // ここでは保存しない。実際に録画開始に成功した設定だけを保存する。
-            } else {
-                w = 1920; h = 1080; fps = 30
-            }
-        }
-        return Triple(w, h, fps)
+        // 内/外カメ別のプリセット(4k/1080p/720p)。fpsは30固定。
+        val preset = CameraCaps.presetFor(Prefs.getPreset(applicationContext, isFrontCamera))
+        return Triple(preset.w, preset.h, 30)
     }
 
     @Synchronized

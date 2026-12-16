@@ -13,6 +13,32 @@ object CameraCaps {
 
     data class Cap(val width: Int, val height: Int, val fpsList: List<Int>)
 
+    /** 画質プリセット(統一した3択)。 */
+    enum class Preset(val key: String, val label: String, val w: Int, val h: Int) {
+        UHD("4k", "4K", 3840, 2160),
+        FHD("1080p", "1080p", 1920, 1080),
+        HD("720p", "720p", 1280, 720)
+    }
+
+    fun presetFor(key: String?): Preset = Preset.values().find { it.key == key } ?: Preset.HD
+
+    /** このカメラが録画で出せるプリセットだけを返す(対応しないものは候補から除外)。最低でも720pは返す。 */
+    fun supportedPresets(ctx: Context, front: Boolean): List<Preset> {
+        val sizes: Set<Long> = try {
+            val mgr = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = cameraId(ctx, front)
+            if (id == null) emptySet()
+            else {
+                val map = mgr.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                map?.getOutputSizes(MediaRecorder::class.java)
+                    ?.map { it.width.toLong() * 100000L + it.height }?.toSet() ?: emptySet()
+            }
+        } catch (e: Exception) { emptySet() }
+        val sup = Preset.values().filter { (it.w.toLong() * 100000L + it.h) in sizes }
+        return if (sup.isEmpty()) listOf(Preset.HD) else sup
+    }
+
     private val COMMON_FPS = listOf(24, 30, 48, 60)
 
     fun cameraId(ctx: Context, front: Boolean): String? {
