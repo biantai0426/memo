@@ -25,6 +25,9 @@ object Prefs {
     // 秘密メニューのパスコード
     private const val KEY_SECRET_CODE = "secret_code"
 
+    // 書き出し先(SAFツリーURI。未設定ならデフォルトのダウンロードフォルダ)
+    private const val KEY_EXPORT_TREE = "export_tree_uri"
+
     private fun sp(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
@@ -59,6 +62,12 @@ object Prefs {
 
     /** 認証が有効 かつ パスワードが設定済みのときだけ true。未設定ならロックアウト回避のため認証しない。 */
     fun authActive(ctx: Context): Boolean = isAuthEnabled(ctx) && getAuthPass(ctx).isNotEmpty()
+
+    // --- 書き出し先フォルダ (SAFツリーURI。null=デフォルトのダウンロード) ---
+    fun getExportTree(ctx: Context): String? = sp(ctx).getString(KEY_EXPORT_TREE, null)
+    fun setExportTree(ctx: Context, uri: String?) {
+        sp(ctx).edit().apply { if (uri == null) remove(KEY_EXPORT_TREE) else putString(KEY_EXPORT_TREE, uri) }.apply()
+    }
 
     // --- 秘密コード (初期値 9999、変更可) ---
     fun getSecretCode(ctx: Context): String = sp(ctx).getString(KEY_SECRET_CODE, "9999") ?: "9999"

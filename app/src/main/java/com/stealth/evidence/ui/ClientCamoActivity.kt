@@ -272,7 +272,7 @@ class ClientCamoActivity : AppCompatActivity() {
         if (targetUrl == "http://127.0.0.1:8080") return
         httpClient.newCall(req("$targetUrl/status")).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { tvTargetIpCamo.text = "⚫" }
+                runOnUiThread { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777")) }
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
@@ -285,14 +285,14 @@ class ClientCamoActivity : AppCompatActivity() {
                     runOnUiThread {
                         isRecording = rec
                         when (status) {
-                            "RECORDING" -> { tvTargetIpCamo.text = "🔴"; ivModeSong.setColorFilter(Color.parseColor("#666666")); ivModeVideo.setColorFilter(Color.parseColor("#FFFFFF")) }
-                            "STARTING", "STOPPING" -> tvTargetIpCamo.text = "🟡"
-                            else -> { tvTargetIpCamo.text = "🟢"; ivModeSong.setColorFilter(Color.parseColor("#FFFFFF")); ivModeVideo.setColorFilter(Color.parseColor("#666666")) }
+                            "RECORDING" -> { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(Color.parseColor("#E53935")); ivModeSong.setColorFilter(Color.parseColor("#666666")); ivModeVideo.setColorFilter(Color.parseColor("#FFFFFF")) }
+                            "STARTING", "STOPPING" -> { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(Color.parseColor("#FBC02D")) }
+                            else -> { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(Color.parseColor("#43A047")); ivModeSong.setColorFilter(Color.parseColor("#FFFFFF")); ivModeVideo.setColorFilter(Color.parseColor("#666666")) }
                         }
                         updateSessionListUI(videos)
                     }
                 } catch (e: Exception) {
-                    runOnUiThread { tvTargetIpCamo.text = "⚫" }
+                    runOnUiThread { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777")) }
                 }
             }
         })
@@ -435,7 +435,7 @@ class ClientCamoActivity : AppCompatActivity() {
 
     private fun setTargetIp(ip: String, showToast: Boolean = true) {
         targetUrl = "http://$ip:8080"
-        tvTargetIpCamo.text = "🟢"
+        tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#43A047"))
         prefs.edit().putString(PREF_KEY_LAST_IP, ip).apply()
         if (showToast) Toast.makeText(this, "接続先を $ip に設定しました", Toast.LENGTH_SHORT).show()
         if (isPreviewVisible) reloadStream()
@@ -468,7 +468,7 @@ class ClientCamoActivity : AppCompatActivity() {
         pool.shutdown()
         Thread {
             pool.awaitTermination(20, TimeUnit.SECONDS)
-            if (!done.get()) runOnUiThread { tvTargetIpCamo.text = "⚫" }
+            if (!done.get()) runOnUiThread { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777")) }
         }.start()
     }
 

@@ -1,136 +1,417 @@
 package com.stealth.evidence.ui
 
+import android.app.Activity
+import android.content.ContentValues
+import android.content.Intent
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.text.InputType
+import android.view.LayoutInflater
 import android.view.View
-import android.widget.ArrayAdapter
+import android.view.ViewGroup
 import android.widget.Button
-import android.widget.ListView
-import android.widget.MediaController
-import android.widget.RelativeLayout
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
-import android.widget.VideoView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.documentfile.provider.DocumentFile
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.ui.PlayerView
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.stealth.evidence.R
 import java.io.File
 
+@UnstableApi
 class VaultActivity : AppCompatActivity() {
 
     private lateinit var vaultManager: VaultManager
-    private lateinit var vaultListView: ListView
-    private lateinit var videoPlayerContainer: RelativeLayout
-    private lateinit var videoView: VideoView
-    private lateinit var btnCloseVideo: Button
+    private lateinit var recycler: RecyclerView
+    private lateinit var adapter: SessionAdapter
+    private lateinit var emptyView: TextView
+    private lateinit var selectionInfo: TextView
+    private lateinit var selectionActions: LinearLayout
     private lateinit var btnSelfDestruct: Button
+    private lateinit var btnSelectMode: ImageButton
+
+    // プレイヤー
+    private lateinit var playerContainer: View
+    private lateinit var playerView: PlayerView
+    private lateinit var btnSpeed: Button
+    private var player: ExoPlayer? = null
     private var currentPlaybackFile: File? = null
+    private var frameMs: Long = 33L
+    private val speeds = floatArrayOf(0.25f, 0.5f, 1.0f, 1.5f, 2.0f)
+    private var speedIndex = 2
+
+    private var sessions: List<VaultManager.Session> = emptyList()
+    private var selectionMode = false
+    private val selectedIds = linkedSetOf<String>()
+
+    // 復号パスワード(録画時と同じ。サービスが保持していればそれを使う)
+    private var vaultPassword: String? = null
+
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
+            Prefs.setExportTree(this, uri.toString())
+            Toast.makeText(this, "書き出し先を変更しました", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_vault)
 
         vaultManager = VaultManager(this)
-        vaultListView = findViewById(R.id.vaultListView)
-        videoPlayerContainer = findViewById(R.id.videoPlayerContainer)
-        videoView = findViewById(R.id.videoView)
-        btnCloseVideo = findViewById(R.id.btnCloseVideo)
+        vaultPassword = StealthCameraService.encryptionPassword
+
+        recycler = findViewById(R.id.vaultRecycler)
+        emptyView = findViewById(R.id.emptyView)
+        selectionInfo = findViewById(R.id.selectionInfo)
+        selectionActions = findViewById(R.id.selectionActions)
         btnSelfDestruct = findViewById(R.id.btnSelfDestruct)
+        btnSelectMode = findViewById(R.id.btnSelectMode)
 
-        val mediaController = MediaController(this)
-        mediaController.setAnchorView(videoView)
-        videoView.setMediaController(mediaController)
+        playerContainer = findViewById(R.id.videoPlayerContainer)
+        playerView = findViewById(R.id.playerView)
+        btnSpeed = findViewById(R.id.btnSpeed)
 
-        loadVaultFiles()
+        adapter = SessionAdapter()
+        recycler.layoutManager = LinearLayoutManager(this)
+        recycler.adapter = adapter
 
-        btnCloseVideo.setOnClickListener {
-            closeVideoPlayer()
-        }
+        findViewById<ImageButton>(R.id.btnExportDest).setOnClickListener { showExportDestDialog() }
+        btnSelectMode.setOnClickListener { if (selectionMode) exitSelectionMode() else enterSelectionMode() }
 
-        // 🚨 自爆ボタン（誤操作を防ぐため長押しで発動） 🚨
+        findViewById<ImageButton>(R.id.btnCloseVideo).setOnClickListener { closeVideoPlayer() }
+        findViewById<ImageButton>(R.id.btnFramePrev).setOnClickListener { stepFrame(-1) }
+        findViewById<ImageButton>(R.id.btnFrameNext).setOnClickListener { stepFrame(1) }
+        btnSpeed.setOnClickListener { cycleSpeed() }
+
+        findViewById<Button>(R.id.btnExportSelected).setOnClickListener { exportSelected() }
+        findViewById<Button>(R.id.btnDeleteSelected).setOnClickListener { deleteSelected() }
+        findViewById<Button>(R.id.btnCancelSelect).setOnClickListener { exitSelectionMode() }
+
         btnSelfDestruct.setOnLongClickListener {
             AlertDialog.Builder(this)
-                .setTitle("🚨 最終警告 🚨")
-                .setMessage("Vault内の全ての証拠データを完全に破壊（ゼロ埋め消去）します。元には戻せません。本当に実行しますか？")
+                .setTitle("最終警告")
+                .setIcon(R.drawable.ic_warning)
+                .setMessage("Vault内の全ての録画データを完全に破壊（ゼロ埋め消去）します。元には戻せません。本当に実行しますか？")
                 .setPositiveButton("完全消去を実行") { _, _ ->
                     vaultManager.executeSelfDestruct()
-                    loadVaultFiles() // リストを空に更新
-                    Toast.makeText(this, "全ての証拠データを完全に破壊しました", Toast.LENGTH_LONG).show()
+                    loadSessions()
+                    Toast.makeText(this, "全ての録画データを完全に破壊しました", Toast.LENGTH_LONG).show()
                 }
                 .setNegativeButton("キャンセル", null)
                 .show()
             true
         }
+
+        loadSessions()
     }
 
-    private fun loadVaultFiles() {
-        val files = vaultManager.getVaultFiles()
-        val fileNames = files.map { it.name }
+    private fun loadSessions() {
+        sessions = vaultManager.getSessions()
+        selectedIds.retainAll(sessions.map { it.id }.toSet())
+        adapter.notifyDataSetChanged()
+        emptyView.visibility = if (sessions.isEmpty()) View.VISIBLE else View.GONE
+        updateSelectionUi()
+    }
 
-        val adapter = ArrayAdapter(
-            this,
-            R.layout.item_vault_file,
-            fileNames
-        )
-        vaultListView.adapter = adapter
-
-        // タップで復号化＆再生開始
-        vaultListView.setOnItemClickListener { _, _, position, _ ->
-            val selectedFile = files[position]
-            playVideo(selectedFile)
+    // ---------- パスワード ----------
+    private fun ensurePassword(onReady: (String) -> Unit) {
+        val pw = vaultPassword
+        if (!pw.isNullOrEmpty()) { onReady(pw); return }
+        val input = EditText(this).apply {
+            hint = "復号パスワード"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
+        AlertDialog.Builder(this)
+            .setTitle("パスワード")
+            .setMessage("録画を暗号化したパスワードを入力してください。")
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val p = input.text.toString()
+                if (p.isEmpty()) Toast.makeText(this, "パスワードが必要です", Toast.LENGTH_SHORT).show()
+                else { vaultPassword = p; onReady(p) }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
 
-        // 長押しでファイルの個別削除
-        vaultListView.setOnItemLongClickListener { _, _, position, _ ->
-            val selectedFile = files[position]
-            AlertDialog.Builder(this)
-                .setTitle("ファイルの削除")
-                .setMessage("${selectedFile.name} を完全に削除しますか？")
-                .setPositiveButton("削除") { _, _ ->
-                    selectedFile.delete()
-                    Toast.makeText(this, "削除しました", Toast.LENGTH_SHORT).show()
-                    loadVaultFiles()
+    // ---------- 再生 ----------
+    private fun playSession(session: VaultManager.Session) {
+        ensurePassword { pw ->
+            Toast.makeText(this, "復号・結合中...", Toast.LENGTH_SHORT).show()
+            Thread {
+                val joined = vaultManager.joinSession(session.id, pw)
+                runOnUiThread {
+                    if (joined == null || !joined.exists()) {
+                        Toast.makeText(this, "復号に失敗しました（パスワード違い？）", Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
+                    startPlayer(joined)
                 }
-                .setNegativeButton("キャンセル", null)
-                .show()
-            true
+            }.start()
         }
     }
 
-    private fun playVideo(datFile: File) {
-        Toast.makeText(this, "復号化中...", Toast.LENGTH_SHORT).show()
+    private fun startPlayer(file: File) {
+        currentPlaybackFile = file
+        playerContainer.visibility = View.VISIBLE
 
-        Thread {
-            val decryptedFile = vaultManager.decryptVideoFile(datFile)
-            runOnUiThread {
-                if (decryptedFile != null && decryptedFile.exists()) {
-                    currentPlaybackFile = decryptedFile
-                    videoPlayerContainer.visibility = View.VISIBLE
-                    videoView.setVideoPath(decryptedFile.absolutePath)
-                    videoView.start()
-                } else {
-                    Toast.makeText(this, "復号化に失敗しました", Toast.LENGTH_SHORT).show()
+        val p = ExoPlayer.Builder(this).build()
+        p.setSeekParameters(SeekParameters.EXACT)
+        player = p
+        playerView.player = p
+        p.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) {
+                    val fr = p.videoFormat?.frameRate ?: -1f
+                    frameMs = if (fr > 0f) (1000f / fr).toLong().coerceAtLeast(10L) else 33L
                 }
             }
-        }.start()
+        })
+        p.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+        speedIndex = 2
+        applySpeed()
+        p.prepare()
+        p.playWhenReady = true
+    }
+
+    private fun stepFrame(dir: Int) {
+        val p = player ?: return
+        p.playWhenReady = false
+        val target = (p.currentPosition + dir * frameMs).coerceIn(0L, if (p.duration > 0) p.duration else Long.MAX_VALUE)
+        p.seekTo(target)
+    }
+
+    private fun cycleSpeed() {
+        speedIndex = (speedIndex + 1) % speeds.size
+        applySpeed()
+    }
+
+    private fun applySpeed() {
+        val s = speeds[speedIndex]
+        player?.playbackParameters = PlaybackParameters(s)
+        btnSpeed.text = (if (s % 1f == 0f) s.toInt().toString() else s.toString()) + "x"
     }
 
     private fun closeVideoPlayer() {
-        videoView.stopPlayback()
-        videoPlayerContainer.visibility = View.GONE
-
-        currentPlaybackFile?.let {
-            if (it.exists()) {
-                it.delete()
-            }
-        }
+        player?.release()
+        player = null
+        playerView.player = null
+        playerContainer.visibility = View.GONE
+        currentPlaybackFile?.let { if (it.exists()) it.delete() }
         currentPlaybackFile = null
     }
 
-    override fun onBackPressed() {
-        if (videoPlayerContainer.visibility == View.VISIBLE) {
-            closeVideoPlayer()
-        } else {
-            super.onBackPressed()
+    // ---------- 選択モード ----------
+    private fun enterSelectionMode() {
+        selectionMode = true
+        updateSelectionUi()
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun exitSelectionMode() {
+        selectionMode = false
+        selectedIds.clear()
+        updateSelectionUi()
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun updateSelectionUi() {
+        selectionActions.visibility = if (selectionMode) View.VISIBLE else View.GONE
+        btnSelfDestruct.visibility = if (selectionMode) View.GONE else View.VISIBLE
+        selectionInfo.visibility = if (selectionMode) View.VISIBLE else View.GONE
+        if (selectionMode) selectionInfo.text = "${selectedIds.size} 件選択中（項目タップで選択）"
+    }
+
+    private fun toggleSelect(id: String) {
+        if (selectedIds.contains(id)) selectedIds.remove(id) else selectedIds.add(id)
+        updateSelectionUi()
+    }
+
+    private fun deleteSelected() {
+        if (selectedIds.isEmpty()) { Toast.makeText(this, "選択されていません", Toast.LENGTH_SHORT).show(); return }
+        val targets = sessions.filter { selectedIds.contains(it.id) }
+        AlertDialog.Builder(this)
+            .setTitle("削除")
+            .setMessage("${targets.size} 件の録画を完全に削除しますか？")
+            .setPositiveButton("削除") { _, _ ->
+                targets.forEach { s -> s.segments.forEach { if (it.exists()) it.delete() } }
+                Toast.makeText(this, "削除しました", Toast.LENGTH_SHORT).show()
+                exitSelectionMode()
+                loadSessions()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    // ---------- 書き出し ----------
+    private fun showExportDestDialog() {
+        val current = Prefs.getExportTree(this)
+        val label = if (current == null) "現在: ダウンロード（デフォルト）"
+                    else "現在: ${friendlyTree(current)}"
+        AlertDialog.Builder(this)
+            .setTitle("書き出し先")
+            .setMessage(label)
+            .setPositiveButton("フォルダを選ぶ") { _, _ -> pickFolder.launch(null) }
+            .setNeutralButton("ダウンロードに戻す") { _, _ ->
+                Prefs.setExportTree(this, null)
+                Toast.makeText(this, "書き出し先をダウンロードに戻しました", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
+    }
+
+    private fun friendlyTree(uriStr: String): String = try {
+        val name = DocumentFile.fromTreeUri(this, Uri.parse(uriStr))?.name
+        name ?: Uri.decode(uriStr.substringAfterLast("/"))
+    } catch (e: Exception) { "選択フォルダ" }
+
+    private fun exportSelected() {
+        if (selectedIds.isEmpty()) { Toast.makeText(this, "選択されていません", Toast.LENGTH_SHORT).show(); return }
+        val tree = Prefs.getExportTree(this)
+        // Android 9以下 + デフォルト(公開ダウンロード)のときは権限が要る
+        if (tree == null && Build.VERSION.SDK_INT <= 28) {
+            val perm = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(perm), 1001)
+                Toast.makeText(this, "ストレージ権限を許可してからもう一度書き出してください", Toast.LENGTH_LONG).show()
+                return
+            }
         }
+        ensurePassword { pw ->
+            val targets = sessions.filter { selectedIds.contains(it.id) }
+            Toast.makeText(this, "${targets.size} 件を書き出し中...", Toast.LENGTH_SHORT).show()
+            Thread {
+                var ok = 0
+                var fail = 0
+                for (s in targets) {
+                    val joined = try { vaultManager.joinSession(s.id, pw) } catch (e: Exception) { null }
+                    if (joined == null || !joined.exists()) { fail++; continue }
+                    val name = "recording_${s.id}.mp4"
+                    val success = if (tree != null) writeToTree(tree, name, joined) else writeToDownloads(name, joined)
+                    if (success) ok++ else fail++
+                    if (joined.exists()) joined.delete()
+                }
+                runOnUiThread {
+                    val where = if (tree == null) "ダウンロード/Memo" else friendlyTree(tree)
+                    Toast.makeText(this,
+                        "書き出し完了: 成功 $ok 件" + (if (fail > 0) " / 失敗 $fail 件" else "") + "\n保存先: $where",
+                        Toast.LENGTH_LONG).show()
+                    exitSelectionMode()
+                }
+            }.start()
+        }
+    }
+
+    /** SAFで選んだ任意フォルダへ書き出す。 */
+    private fun writeToTree(treeUri: String, name: String, src: File): Boolean = try {
+        val dir = DocumentFile.fromTreeUri(this, Uri.parse(treeUri))
+        val existing = dir?.findFile(name)
+        existing?.delete()
+        val doc = dir?.createFile("video/mp4", name)
+        if (doc == null) false else {
+            contentResolver.openOutputStream(doc.uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+            true
+        }
+    } catch (e: Exception) { false }
+
+    /** デフォルトの公開ダウンロードフォルダ(Download/Memo)へ書き出し、プレイヤーから見えるよう登録。 */
+    private fun writeToDownloads(name: String, src: File): Boolean = try {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Memo")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri == null) false else {
+                resolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+                values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                true
+            }
+        } else {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Memo")
+            if (!dir.exists()) dir.mkdirs()
+            val dst = File(dir, name)
+            src.inputStream().use { input -> dst.outputStream().use { input.copyTo(it) } }
+            MediaScannerConnection.scanFile(this, arrayOf(dst.absolutePath), arrayOf("video/mp4"), null)
+            true
+        }
+    } catch (e: Exception) { false }
+
+    // ---------- 一覧アダプタ ----------
+    inner class SessionAdapter : RecyclerView.Adapter<SessionAdapter.VH>() {
+        inner class VH(v: View) : RecyclerView.ViewHolder(v) {
+            val check: ImageView = v.findViewById(R.id.itemCheck)
+            val title: TextView = v.findViewById(R.id.itemTitle)
+            val sub: TextView = v.findViewById(R.id.itemSub)
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val v = LayoutInflater.from(parent.context).inflate(R.layout.item_vault_session, parent, false)
+            return VH(v)
+        }
+
+        override fun getItemCount(): Int = sessions.size
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val s = sessions[position]
+            val sizeMb = s.totalSize / (1024 * 1024)
+            holder.title.text = "録画 ${s.id}"
+            holder.sub.text = "${s.segments.size}本 ・ ${sizeMb}MB"
+            holder.check.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            holder.check.alpha = if (selectedIds.contains(s.id)) 1.0f else 0.25f
+            holder.itemView.setOnClickListener {
+                if (selectionMode) { toggleSelect(s.id); notifyItemChanged(position) }
+                else playSession(s)
+            }
+            holder.itemView.setOnLongClickListener {
+                if (!selectionMode) {
+                    enterSelectionMode()
+                    toggleSelect(s.id); notifyItemChanged(position)
+                }
+                true
+            }
+        }
+    }
+
+    override fun onBackPressed() {
+        when {
+            playerContainer.visibility == View.VISIBLE -> closeVideoPlayer()
+            selectionMode -> exitSelectionMode()
+            else -> super.onBackPressed()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (playerContainer.visibility == View.VISIBLE) player?.pause()
     }
 
     override fun onDestroy() {
