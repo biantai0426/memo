@@ -53,7 +53,7 @@ class VaultActivity : AppCompatActivity() {
     private lateinit var playerView: PlayerView
     private lateinit var btnSpeed: Button
     private var player: ExoPlayer? = null
-    private var currentPlaybackFile: File? = null
+    private var currentPlaybackFiles: List<File> = emptyList()
     private var frameMs: Long = 33L
     private val speeds = floatArrayOf(0.25f, 0.5f, 1.0f, 1.5f, 2.0f)
     private var speedIndex = 2
@@ -167,22 +167,23 @@ class VaultActivity : AppCompatActivity() {
     // ---------- 再生 ----------
     private fun playSession(session: VaultManager.Session) {
         ensurePassword { pw ->
-            Toast.makeText(this, "復号・結合中...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "復号中...", Toast.LENGTH_SHORT).show()
             Thread {
-                val joined = vaultManager.joinSession(session.id, pw)
+                // セグメントは繋がず、個別に復号してプレイリストで連続再生する
+                val parts = vaultManager.decryptSessionSegments(session.id, pw)
                 runOnUiThread {
-                    if (joined == null || !joined.exists()) {
+                    if (parts.isEmpty()) {
                         Toast.makeText(this, "復号に失敗しました（パスワード違い？）", Toast.LENGTH_SHORT).show()
                         return@runOnUiThread
                     }
-                    startPlayer(joined)
+                    startPlayer(parts)
                 }
             }.start()
         }
     }
 
-    private fun startPlayer(file: File) {
-        currentPlaybackFile = file
+    private fun startPlayer(files: List<File>) {
+        currentPlaybackFiles = files
         playerContainer.visibility = View.VISIBLE
 
         val p = ExoPlayer.Builder(this).build()
@@ -197,7 +198,8 @@ class VaultActivity : AppCompatActivity() {
                 }
             }
         })
-        p.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+        // 全セグメントをプレイリストに積む(端から端まで連続再生される)
+        p.setMediaItems(files.map { MediaItem.fromUri(Uri.fromFile(it)) })
         speedIndex = 2
         applySpeed()
         p.prepare()
@@ -227,8 +229,8 @@ class VaultActivity : AppCompatActivity() {
         player = null
         playerView.player = null
         playerContainer.visibility = View.GONE
-        currentPlaybackFile?.let { if (it.exists()) it.delete() }
-        currentPlaybackFile = null
+        currentPlaybackFiles.forEach { if (it.exists()) it.delete() }
+        currentPlaybackFiles = emptyList()
     }
 
     // ---------- 選択モード ----------

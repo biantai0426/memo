@@ -48,7 +48,22 @@ class VaultManager(private val context: Context) {
         return if (Crypto.decryptFile(datFile, out, password)) out else null
     }
 
-    /** セッションの全セグメントを復号→1本に連結して返す。失敗で null。 */
+    /**
+     * セッションの全セグメントを復号して、順番どおりの一時ファイル(.mp4)リストで返す。
+     * 連結(mux)はしない。各セグメントは単体で正常再生できるMP4なので、
+     * ExoPlayerのプレイリストで連続再生すればmuxer由来の不具合を回避できる。
+     */
+    fun decryptSessionSegments(sessionId: String, password: String): List<File> {
+        val session = getSessions().find { it.id == sessionId } ?: return emptyList()
+        val out = mutableListOf<File>()
+        for (seg in session.segments) {
+            val dec = decryptSegment(seg, password) ?: continue
+            out.add(dec)
+        }
+        return out
+    }
+
+    /** セッションの全セグメントを復号→1本に連結して返す。失敗で null。(ダウンロード/書き出し用) */
     fun joinSession(sessionId: String, password: String): File? {
         val session = getSessions().find { it.id == sessionId } ?: return null
         if (session.segments.isEmpty()) return null
