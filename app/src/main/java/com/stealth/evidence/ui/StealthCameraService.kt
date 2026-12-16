@@ -173,7 +173,7 @@ class StealthCameraService : Service() {
             val max = CameraCaps.maxCap(applicationContext, isFrontCamera)
             if (max != null) {
                 w = max.width; h = max.height; fps = max.fpsList.maxOrNull() ?: 30
-                Prefs.setRecConfig(applicationContext, w, h, fps)
+                // ここでは保存しない。実際に録画開始に成功した設定だけを保存する。
             } else {
                 w = 1920; h = 1080; fps = 30
             }
@@ -205,37 +205,68 @@ class StealthCameraService : Service() {
 
         currentRecordState = RecordState.STARTING
         try {
-            val (w, h, fps) = resolveConfig()
-            curW = w; curH = h; curFps = fps
-            val bitrate = (w.toLong() * h * fps * 0.12).toInt().coerceIn(2_000_000, 40_000_000)
-
             sessionId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             plainIndex = 0
             val first = newPlainFile()
             currentPlainFile = first
 
-            mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this)
-            else @Suppress("DEPRECATION") MediaRecorder()
+            // 希望の設定 → ダメなら 1080p → 720p と自動で落として、必ず録画を開始する。
+            // (端末のエンコーダが対応しない解像度だと prepare() で落ちるため)
+            val resolved = resolveConfig()
+            val candidates = linkedSetOf(
+                resolved,
+                Triple(1920, 1080, 30),
+                Triple(1280, 720, 30)
+            ).toList()
 
-            mediaRecorder?.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setVideoSource(MediaRecorder.VideoSource.SURFACE)
-                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setOutputFile(first.absolutePath)
-                setVideoEncodingBitRate(bitrate)
-                setVideoFrameRate(fps)
-                setVideoSize(w, h)
-                setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioEncodingBitRate(128_000)
-                setAudioSamplingRate(44_100)
-                setOrientationHint(if (isFrontCamera) 270 else 90)
-                // 15秒ぶんのサイズでロールオーバー(=シームレス区切り)
-                val segSec = Prefs.getSegmentSec(applicationContext)
-                val maxBytes = ((bitrate + 128_000).toLong() / 8L) * segSec
-                setMaxFileSize(maxBytes.coerceAtLeast(512 * 1024))
-                setOnInfoListener { _, what, _ -> onRecorderInfo(what) }
-                prepare()
+            var prepared = false
+            for ((w, h, fps) in candidates) {
+                try {
+                    val bitrate = (w.toLong() * h * fps * 0.12).toInt().coerceIn(2_000_000, 40_000_000)
+                    val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this)
+                    else @Suppress("DEPRECATION") MediaRecorder()
+                    rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                    rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    rec.setOutputFile(first.absolutePath)
+                    rec.setVideoEncodingBitRate(bitrate)
+                    rec.setVideoFrameRate(fps)
+                    rec.setVideoSize(w, h)
+                    rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                    rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    rec.setAudioEncodingBitRate(128_000)
+                    rec.setAudioSamplingRate(44_100)
+                    rec.setOrientationHint(if (isFrontCamera) 270 else 90)
+                    val segSec = Prefs.getSegmentSec(applicationContext)
+                    val maxBytes = ((bitrate + 128_000).toLong() / 8L) * segSec
+                    rec.setMaxFileSize(maxBytes.coerceAtLeast(512 * 1024))
+                    rec.setOnInfoListener { _, what, _ -> onRecorderInfo(what) }
+                    rec.prepare()
+                    mediaRecorder = rec
+                    curW = w; curH = h; curFps = fps
+                    Prefs.setRecConfig(applicationContext, w, h, fps) // 成功した設定を保存
+                    if (w != resolved.first || h != resolved.second) {
+                        Log.w(TAG, "fell back to ${w}x${h}@${fps} (wanted ${resolved.first}x${resolved.second})")
+                    }
+                    prepared = true
+                    break
+                } catch (e: Exception) {
+                    Log.e(TAG, "recorder config failed ${w}x${h}@${fps}", e)
+                    try { mediaRecorder?.reset() } catch (_: Exception) {}
+                    try { mediaRecorder?.release() } catch (_: Exception) {}
+                    mediaRecorder = null
+                }
+            }
+
+            if (!prepared) {
+                currentPlainFile = null
+                currentRecordState = RecordState.IDLE
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(applicationContext,
+                        "録画開始に失敗しました（この端末で使える解像度が見つかりませんでした）",
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+                return
             }
 
             startCaptureSession(includeRecording = true)
@@ -244,6 +275,11 @@ class StealthCameraService : Service() {
             releaseRecorder()
             currentPlainFile = null
             currentRecordState = RecordState.IDLE
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(applicationContext,
+                    "録画開始に失敗しました: ${e.message}",
+                    android.widget.Toast.LENGTH_LONG).show()
+            }
         }
     }
 
