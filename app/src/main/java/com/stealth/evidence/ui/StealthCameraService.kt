@@ -248,10 +248,7 @@ class StealthCameraService : Service() {
                     rec.setAudioEncodingBitRate(128_000)
                     rec.setAudioSamplingRate(44_100)
                     rec.setOrientationHint(if (isFrontCamera) 270 else 90)
-                    val segSec = Prefs.getSegmentSec(applicationContext)
-                    val maxBytes = ((bitrate + 128_000).toLong() / 8L) * segSec
-                    rec.setMaxFileSize(maxBytes.coerceAtLeast(512 * 1024))
-                    rec.setOnInfoListener { _, what, _ -> onRecorderInfo(what) }
+                    // 分割(setNextOutputFile)はしない。1本に連続記録し、停止時にまとめて暗号化する。
                     rec.prepare()
                     mediaRecorder = rec
                     curW = w; curH = h; curFps = fps
@@ -455,8 +452,7 @@ class StealthCameraService : Service() {
                         if (includeRecording) {
                             mediaRecorder?.start()
                             currentRecordState = RecordState.RECORDING
-                            nextArmedFile = null
-                            armNextFile() // 次セグメントを先に予約
+                            // 分割はしないので次ファイルの予約(armNextFile)は不要
                             // プレビューは録画と切り離し、間引いた単発キャプチャで撮る
                             startPreviewSnapshots(session, camera)
                             Log.d(TAG, "Recording started: ${curW}x${curH}@${curFps}")
