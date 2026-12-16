@@ -342,6 +342,7 @@ class StealthCameraService : Service() {
         currentRecordState = RecordState.STOPPING
         backgroundHandler?.post {
             try {
+                stopPreviewSnapshots()
                 try { captureSession?.stopRepeating() } catch (e: Exception) { Log.w(TAG, "stopRepeating", e) }
                 Thread.sleep(120)
                 val last = currentPlainFile
@@ -377,7 +378,7 @@ class StealthCameraService : Service() {
             if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
 
             imageReader?.close()
-            imageReader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2).apply {
+            imageReader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 4).apply {
                 setOnImageAvailableListener({ reader ->
                     val image = reader.acquireLatestImage()
                     if (image != null) {
@@ -405,6 +406,7 @@ class StealthCameraService : Service() {
 
     private fun startCaptureSession(includeRecording: Boolean) {
         val camera = cameraDevice ?: run { currentRecordState = RecordState.IDLE; return }
+        stopPreviewSnapshots()
         captureSession?.close()
         captureSession = null
         try {
@@ -412,11 +414,18 @@ class StealthCameraService : Service() {
             val requestBuilder = camera.createCaptureRequest(template)
             requestBuilder.set(CaptureRequest.JPEG_ORIENTATION, if (isFrontCamera) 270 else 90)
 
+            // セッションに載せるサーフェス。録画中もプレビューJPEGは“載せる”が、
+            // 連続リクエストには入れない(= プレビューが詰まっても録画は絶対に止まらない)。
             val surfaces = mutableListOf<android.view.Surface>()
-            imageReader?.surface?.let { requestBuilder.addTarget(it); surfaces.add(it) }
-            if (includeRecording && mediaRecorder != null) {
-                val recordSurface = mediaRecorder!!.surface
-                requestBuilder.addTarget(recordSurface); surfaces.add(recordSurface)
+            imageReader?.surface?.let { surfaces.add(it) }
+            val recordSurface = if (includeRecording && mediaRecorder != null) mediaRecorder!!.surface else null
+            if (recordSurface != null) surfaces.add(recordSurface)
+
+            // 連続リクエストの対象: 録画中は録画サーフェスだけ / 待機中はプレビューJPEG
+            if (recordSurface != null) {
+                requestBuilder.addTarget(recordSurface)
+            } else {
+                imageReader?.surface?.let { requestBuilder.addTarget(it) }
             }
 
             camera.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
@@ -429,6 +438,8 @@ class StealthCameraService : Service() {
                             currentRecordState = RecordState.RECORDING
                             nextArmedFile = null
                             armNextFile() // 次セグメントを先に予約
+                            // プレビューは録画と切り離し、間引いた単発キャプチャで撮る
+                            startPreviewSnapshots(session, camera)
                             Log.d(TAG, "Recording started: ${curW}x${curH}@${curFps}")
                         } else {
                             currentRecordState = RecordState.IDLE
@@ -454,7 +465,34 @@ class StealthCameraService : Service() {
         }
     }
 
+    // ---- 録画中のプレビュー: 録画と切り離した“間引き”単発キャプチャ(約3fps) ----
+    // 連続リクエストは録画サーフェスだけなので、ここが詰まっても録画は止まらない。
+    @Volatile private var previewSnapshotActive = false
+    private fun startPreviewSnapshots(session: CameraCaptureSession, camera: CameraDevice) {
+        val ir = imageReader ?: return
+        previewSnapshotActive = true
+        val req = try {
+            camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                set(CaptureRequest.JPEG_ORIENTATION, if (isFrontCamera) 270 else 90)
+                addTarget(ir.surface)
+            }.build()
+        } catch (e: Exception) {
+            Log.w(TAG, "preview request build failed", e); return
+        }
+        val loop = object : Runnable {
+            override fun run() {
+                if (!previewSnapshotActive || currentRecordState != RecordState.RECORDING) return
+                try { session.capture(req, null, backgroundHandler) } catch (_: Exception) { /* 録画とは無関係 */ }
+                backgroundHandler?.postDelayed(this, 300L)
+            }
+        }
+        backgroundHandler?.post(loop)
+    }
+
+    private fun stopPreviewSnapshots() { previewSnapshotActive = false }
+
     private fun closeCamera() {
+        stopPreviewSnapshots()
         captureSession?.close(); captureSession = null
         cameraDevice?.close(); cameraDevice = null
         imageReader?.close(); imageReader = null
