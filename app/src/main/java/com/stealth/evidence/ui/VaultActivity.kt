@@ -65,6 +65,11 @@ class VaultActivity : AppCompatActivity() {
     // 復号パスワード(録画時と同じ。サービスが保持していればそれを使う)
     private var vaultPassword: String? = null
 
+    // 端末から動画を選んで修復する
+    private val pickVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importAndRepair(uri)
+    }
+
     private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             try {
@@ -99,6 +104,7 @@ class VaultActivity : AppCompatActivity() {
         recycler.layoutManager = LinearLayoutManager(this)
         recycler.adapter = adapter
 
+        findViewById<ImageButton>(R.id.btnImport).setOnClickListener { pickVideo.launch(arrayOf("video/*")) }
         findViewById<ImageButton>(R.id.btnExportDest).setOnClickListener { showExportDestDialog() }
         btnSelectMode.setOnClickListener { if (selectionMode) exitSelectionMode() else enterSelectionMode() }
 
@@ -364,6 +370,61 @@ class VaultActivity : AppCompatActivity() {
             true
         }
     } catch (e: Exception) { false }
+
+    // ---------- インポート修復 ----------
+    private fun importAndRepair(uri: Uri) {
+        val tree = Prefs.getExportTree(this)
+        if (tree == null && Build.VERSION.SDK_INT <= 28) {
+            val perm = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(perm), 1001)
+                Toast.makeText(this, "ストレージ権限を許可してからもう一度インポートしてください", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+        val outName = "fixed_" + displayNameOf(uri)
+        Toast.makeText(this, "修復中...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val stamp = System.currentTimeMillis()
+            val cache = File(cacheDir, "import_src_$stamp.mp4")
+            val out = File(cacheDir, "import_fixed_$stamp.mp4")
+            var ok = false
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    cache.outputStream().use { input.copyTo(it) }
+                }
+                if (cache.exists() && cache.length() > 0 && VideoJoiner.repair(cache, out) && out.exists()) {
+                    ok = if (tree != null) writeToTree(tree, outName, out) else writeToDownloads(outName, out)
+                }
+            } catch (e: Exception) {
+                ok = false
+            } finally {
+                if (cache.exists()) cache.delete()
+                if (out.exists()) out.delete()
+            }
+            val where = if (tree == null) "ダウンロード/Memo" else friendlyTree(tree)
+            runOnUiThread {
+                if (ok) Toast.makeText(this, "修復完了: $outName\n保存先: $where", Toast.LENGTH_LONG).show()
+                else Toast.makeText(this, "修復に失敗しました（対応していない動画かもしれません）", Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    /** content Uri から元のファイル名を取り出す(取れなければタイムスタンプ)。拡張子は.mp4に揃える。 */
+    private fun displayNameOf(uri: Uri): String {
+        var name: String? = null
+        try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = c.getString(idx)
+                }
+            }
+        } catch (_: Exception) {}
+        var n = name ?: "import_${System.currentTimeMillis()}.mp4"
+        if (!n.lowercase().endsWith(".mp4")) n = n.substringBeforeLast('.', n) + ".mp4"
+        return n
+    }
 
     // ---------- 一覧アダプタ ----------
     inner class SessionAdapter : RecyclerView.Adapter<SessionAdapter.VH>() {

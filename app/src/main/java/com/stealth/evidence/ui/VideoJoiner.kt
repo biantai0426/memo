@@ -139,6 +139,98 @@ object VideoJoiner {
         }
     }
 
+    /**
+     * 単一のMP4を、再エンコードなしで時間軸を正規化して書き直す(修復)。
+     * 各トラックを先頭サンプル基準で0始まりに直し、厳密に単調増加させる。
+     * 「再生が途中で止まる/尺や時間軸がおかしい」系のMP4を直すのに使う。
+     * 成功で true。ヘッダごと壊れて読めない動画は false。
+     */
+    fun repair(input: File, output: File): Boolean {
+        if (!input.exists() || input.length() == 0L) return false
+        var muxer: MediaMuxer? = null
+        var started = false
+        try {
+            muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+            val rotation = readRotation(input)
+            if (rotation != 0) {
+                try { muxer.setOrientationHint(rotation) } catch (_: Exception) {}
+            }
+
+            var videoOutTrack = -1
+            var audioOutTrack = -1
+            run {
+                val ex = MediaExtractor()
+                ex.setDataSource(input.absolutePath)
+                for (i in 0 until ex.trackCount) {
+                    val fmt = ex.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith("video/") && videoOutTrack < 0) {
+                        videoOutTrack = muxer.addTrack(fmt)
+                    } else if (mime.startsWith("audio/") && audioOutTrack < 0) {
+                        audioOutTrack = muxer.addTrack(fmt)
+                    }
+                }
+                ex.release()
+            }
+            if (videoOutTrack < 0 && audioOutTrack < 0) return false
+
+            muxer.start()
+            started = true
+
+            val buffer = ByteBuffer.allocate(MAX_SAMPLE)
+            val info = MediaCodec.BufferInfo()
+
+            val ex = MediaExtractor()
+            ex.setDataSource(input.absolutePath)
+            val trackMap = HashMap<Int, Int>()
+            for (i in 0 until ex.trackCount) {
+                val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
+                when {
+                    mime.startsWith("video/") && videoOutTrack >= 0 -> trackMap[i] = videoOutTrack
+                    mime.startsWith("audio/") && audioOutTrack >= 0 -> trackMap[i] = audioOutTrack
+                }
+            }
+            for (t in trackMap.keys) ex.selectTrack(t)
+
+            val firstByOut = HashMap<Int, Long>()
+            val lastByOut = HashMap<Int, Long>()
+            while (true) {
+                val srcTrack = ex.sampleTrackIndex
+                if (srcTrack < 0) break
+                val outTrack = trackMap[srcTrack]
+                if (outTrack == null) { ex.advance(); continue }
+
+                buffer.clear()
+                val size = ex.readSampleData(buffer, 0)
+                if (size < 0) break
+
+                val srcTime = ex.sampleTime
+                val first = firstByOut.getOrPut(outTrack) { srcTime }
+                var pts = srcTime - first
+                val last = lastByOut[outTrack]
+                if (last != null && pts <= last) pts = last + 1 // 単調性の保険
+
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = pts
+                info.flags = extractorToCodecFlags(ex.sampleFlags)
+                muxer.writeSampleData(outTrack, buffer, info)
+                lastByOut[outTrack] = pts
+                ex.advance()
+            }
+            ex.release()
+            return true
+        } catch (e: Exception) {
+            Log.e(TAG, "repair failed", e)
+            if (output.exists()) output.delete()
+            return false
+        } finally {
+            try { if (started) muxer?.stop() } catch (e: Exception) {}
+            try { muxer?.release() } catch (e: Exception) {}
+        }
+    }
+
     /** MP4に埋め込まれた回転(度)を読む。失敗時は0。 */
     private fun readRotation(file: File): Int {
         val r = MediaMetadataRetriever()
