@@ -15,6 +15,18 @@ android {
         versionName = "1.0"
     }
 
+    // 固定のデバッグ署名鍵を使う。
+    // これでCIのビルドごとに署名が変わらなくなり、APKを「上書き更新」でインストールできる
+    // (= 以後はアンインストール不要、Vaultのデータも保持される)。
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false

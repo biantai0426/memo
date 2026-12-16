@@ -3,6 +3,7 @@ package com.stealth.evidence.ui
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.util.Log
 import java.io.File
@@ -26,9 +27,18 @@ object VideoJoiner {
         try {
             muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-            // 最初のセグメントからトラックを作る
+            // 最初のセグメントの回転情報を引き継ぐ(これが無いと結合時に横向きになる)
+            val rotation = readRotation(inputs[0])
+            if (rotation != 0) {
+                try { muxer.setOrientationHint(rotation) } catch (_: Exception) {}
+            }
+
+            // 最初のセグメントからトラックを作る。
+            // あわせて各トラックの「1サンプルの長さ(us)」を控えておき、
+            // セグメントの継ぎ目に入れる間隔として使う(映像・音声で別々に計算する)。
             var videoOutTrack = -1
             var audioOutTrack = -1
+            val stepByOut = HashMap<Int, Long>() // 出力トラック番号 -> 1サンプルの長さ(us)
             run {
                 val ex = MediaExtractor()
                 ex.setDataSource(inputs[0].absolutePath)
@@ -37,8 +47,15 @@ object VideoJoiner {
                     val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
                     if (mime.startsWith("video/") && videoOutTrack < 0) {
                         videoOutTrack = muxer.addTrack(fmt)
+                        val fps = if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE))
+                            fmt.getInteger(MediaFormat.KEY_FRAME_RATE) else 30
+                        stepByOut[videoOutTrack] = 1_000_000L / (if (fps > 0) fps else 30)
                     } else if (mime.startsWith("audio/") && audioOutTrack < 0) {
                         audioOutTrack = muxer.addTrack(fmt)
+                        val sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE))
+                            fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+                        // AACは1フレーム=1024サンプル
+                        stepByOut[audioOutTrack] = 1_024L * 1_000_000L / (if (sr > 0) sr else 48000)
                     }
                 }
                 ex.release()
@@ -50,7 +67,11 @@ object VideoJoiner {
 
             val buffer = ByteBuffer.allocate(MAX_SAMPLE)
             val info = MediaCodec.BufferInfo()
-            var ptsOffsetUs = 0L
+
+            // 出力トラックごとに、次セグメントを置き始めるオフセット(us)を独立して持つ。
+            // 共通オフセットにすると、音声の方が少し長い分だけ映像が前へずれて
+            // 継ぎ目に映像ギャップ/音ズレが出る(これが「10秒で止まる」原因だった)。
+            val nextOffsetByOut = HashMap<Int, Long>()
 
             for (seg in inputs) {
                 val ex = MediaExtractor()
@@ -66,7 +87,13 @@ object VideoJoiner {
                 }
                 for (t in trackMap.keys) ex.selectTrack(t)
 
-                var segMaxPts = 0L
+                // このセグメント内での各出力トラックの先頭サンプル時刻(us)。
+                // 端末によってセグメントの時刻が0始まりだったり連番だったりするので、
+                // 「このセグメントの先頭」を基準に正規化することでどちらでも正しく繋がる。
+                val segFirstByOut = HashMap<Int, Long>()
+                // このセグメントで各トラックに最後に書いた出力PTS(us)。
+                val segLastByOut = HashMap<Int, Long>()
+
                 while (true) {
                     val srcTrack = ex.sampleTrackIndex
                     if (srcTrack < 0) break
@@ -77,16 +104,28 @@ object VideoJoiner {
                     val size = ex.readSampleData(buffer, 0)
                     if (size < 0) break
 
-                    val pts = ex.sampleTime + ptsOffsetUs
+                    val srcTime = ex.sampleTime
+                    val first = segFirstByOut.getOrPut(outTrack) { srcTime }
+                    val baseOffset = nextOffsetByOut[outTrack] ?: 0L
+                    val outPts = baseOffset + (srcTime - first)
+
                     info.offset = 0
                     info.size = size
-                    info.presentationTimeUs = pts
+                    info.presentationTimeUs = outPts
                     info.flags = extractorToCodecFlags(ex.sampleFlags)
                     muxer.writeSampleData(outTrack, buffer, info)
-                    if (pts > segMaxPts) segMaxPts = pts
+
+                    segLastByOut[outTrack] = outPts
                     ex.advance()
                 }
-                ptsOffsetUs = segMaxPts + 33_000L // 次セグメントを1フレーム分後ろへ
+
+                // 各トラックの次オフセット = このセグメントで最後に書いたPTS + そのトラックの1サンプル長。
+                // トラックごとに独立して進めるので、映像と音声がずれない。
+                for (ot in trackMap.values.toSet()) {
+                    val last = segLastByOut[ot] ?: continue
+                    val step = stepByOut[ot] ?: 33_000L
+                    nextOffsetByOut[ot] = last + step
+                }
                 ex.release()
             }
             return true
@@ -97,6 +136,19 @@ object VideoJoiner {
         } finally {
             try { if (started) muxer?.stop() } catch (e: Exception) {}
             try { muxer?.release() } catch (e: Exception) {}
+        }
+    }
+
+    /** MP4に埋め込まれた回転(度)を読む。失敗時は0。 */
+    private fun readRotation(file: File): Int {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(file.absolutePath)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        } catch (e: Exception) {
+            0
+        } finally {
+            try { r.release() } catch (_: Exception) {}
         }
     }
 
