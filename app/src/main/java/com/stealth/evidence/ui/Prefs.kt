@@ -77,8 +77,16 @@ object Prefs {
     }
 
     // --- 秘密コード (初期値 9999、変更可) ---
+    private const val KEY_LAST_IP = "last_client_ip"
+
     fun getSecretCode(ctx: Context): String = sp(ctx).getString(KEY_SECRET_CODE, "9999") ?: "9999"
     fun setSecretCode(ctx: Context, code: String) {
         sp(ctx).edit().putString(KEY_SECRET_CODE, code).apply()
+    }
+
+    // --- 接続先 IP (ClientCamo/Client 共通) ---
+    fun getIpAddress(ctx: Context): String? = sp(ctx).getString(KEY_LAST_IP, null)
+    fun setIpAddress(ctx: Context, ip: String) {
+        sp(ctx).edit().putString(KEY_LAST_IP, ip).apply()
     }
 }
