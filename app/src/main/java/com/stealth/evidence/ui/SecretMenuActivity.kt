@@ -43,41 +43,30 @@ class SecretMenuActivity : AppCompatActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            sendNotify()
-            Toast.makeText(this, "VOLUME_DOWN dispatched", Toast.LENGTH_SHORT).show();
+            sendNotify(msg = "音量ダウン!")
             return true
         }
         return super.dispatchKeyEvent(event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            sendNotify();
-            Toast.makeText(this, "VOLUME_DOWN detected (${event?.action})", Toast.LENGTH_SHORT).show();
-            return true
-        }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            sendNotify();
-            Toast.makeText(this, "VOLUME_UP detected (${event?.action})", Toast.LENGTH_SHORT).show();
-            return true
-        }
         return super.onKeyUp(keyCode, event)
     }
 
-    private fun sendNotify() {
+    private fun sendNotify(msg: String = "通知を送信") {
         val ip = if (isServerRunning) "127.0.0.1" else Prefs.getIpAddress(this) ?: getLocalIpAddress()
         val url = "http://$ip:8080/notify"
         httpClient.newCall(Request.Builder().url(url).get().build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { Toast.makeText(this@SecretMenuActivity, "通知送信失敗 ($url)", Toast.LENGTH_SHORT).show() }
+                runOnUiThread { Toast.makeText(this@SecretMenuActivity, "送信失敗 ($url)", Toast.LENGTH_SHORT).show() }
             }
             override fun onResponse(call: Call, response: Response) {
-                val ip2 = ip
-                runOnUiThread { Toast.makeText(this@SecretMenuActivity, "通知を送信 ($ip2)", Toast.LENGTH_SHORT).show() }
+                val displayMsg = "$msg ($ip)"
+                runOnUiThread { Toast.makeText(this@SecretMenuActivity, displayMsg, Toast.LENGTH_LONG).show() }
                 response.close()
             }
         })
