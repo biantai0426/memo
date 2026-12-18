@@ -69,11 +69,15 @@ class SecretMenuActivity : AppCompatActivity() {
     }
 
     private fun sendNotify() {
-        val url = if (isServerRunning) "http://127.0.0.1:8080/notify" else "http://192.168.1.100:8080/notify"
+        val ip = if (isServerRunning) "127.0.0.1" else Prefs.getIpAddress(this) ?: getLocalIpAddress()
+        val url = "http://$ip:8080/notify"
         httpClient.newCall(Request.Builder().url(url).get().build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread { Toast.makeText(this@SecretMenuActivity, "通知送信失敗 ($url)", Toast.LENGTH_SHORT).show() }
+            }
             override fun onResponse(call: Call, response: Response) {
-                Toast.makeText(this@SecretMenuActivity, "通知を送信", Toast.LENGTH_SHORT).show()
+                val ip2 = ip
+                runOnUiThread { Toast.makeText(this@SecretMenuActivity, "通知を送信 ($ip2)", Toast.LENGTH_SHORT).show() }
                 response.close()
             }
         })
