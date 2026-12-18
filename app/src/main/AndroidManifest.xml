@@ -19,6 +19,7 @@
     
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_launcher_memo"
         android:label="Memo"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
