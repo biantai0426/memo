@@ -42,12 +42,20 @@ class SecretMenuActivity : AppCompatActivity() {
     private val httpClient = OkHttpClient()
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) { sendNotify(); return true }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            sendNotify();
+            Toast.makeText(this, "VOLUME_DOWN detected (${event?.action})", Toast.LENGTH_SHORT).show();
+            return true
+        }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) { sendNotify(); return true }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            sendNotify();
+            Toast.makeText(this, "VOLUME_UP detected (${event?.action})", Toast.LENGTH_SHORT).show();
+            return true
+        }
         return super.onKeyUp(keyCode, event)
     }
 
