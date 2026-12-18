@@ -561,7 +561,6 @@ class ClientCamoActivity : AppCompatActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && event.action == KeyEvent.ACTION_DOWN) {
             sendServerRequest("$targetUrl/notify")
-            Toast.makeText(this, "音量 DOWN で通知!", Toast.LENGTH_SHORT).show()
             vibrateFeedback(longArrayOf(0, 50))
             return true
         }
