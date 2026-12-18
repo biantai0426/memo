@@ -564,6 +564,16 @@ class ClientCamoActivity : AppCompatActivity() {
             vibrateFeedback(longArrayOf(0, 50))
             return true
         }
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP && event.action == KeyEvent.ACTION_DOWN) {
+            if (!isRecording) {
+                vibrateFeedback(longArrayOf(0, 60, 120, 60)) // バイブ2回
+                sendServerRequest("$targetUrl/start")
+            } else {
+                vibrateFeedback(longArrayOf(0, 50))             // バイブ1回（長め）
+                sendServerRequest("$targetUrl/stop")
+            }
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 
