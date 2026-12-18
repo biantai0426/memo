@@ -569,7 +569,7 @@ class ClientCamoActivity : AppCompatActivity() {
                 vibrateFeedback(longArrayOf(0, 60, 120, 60)) // バイブ2回
                 sendServerRequest("$targetUrl/start")
             } else {
-                vibrateFeedback(longArrayOf(0, 50))             // バイブ1回（長め）
+                vibrateFeedback(longArrayOf(0, 250)) // バイブ1回（長め）
                 sendServerRequest("$targetUrl/stop")
             }
             return true
