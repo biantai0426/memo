@@ -15,6 +15,7 @@ import android.os.Vibrator
 import android.text.InputType
 import android.util.Base64
 import android.view.LayoutInflater
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -555,6 +556,16 @@ class ClientCamoActivity : AppCompatActivity() {
             }
             .setNegativeButton("キャンセル", null)
             .show()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && event.action == KeyEvent.ACTION_DOWN) {
+            sendServerRequest("$targetUrl/notify")
+            Toast.makeText(this, "音量 DOWN で通知!", Toast.LENGTH_SHORT).show()
+            vibrateFeedback(longArrayOf(0, 50))
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {

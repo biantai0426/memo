@@ -42,9 +42,14 @@ class SecretMenuActivity : AppCompatActivity() {
     private val httpClient = OkHttpClient()
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            sendNotify(msg = "音量ダウン!")
-            return true
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                sendNotify(msg = "音量ダウン!")
+                return true
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                sendNotify(msg = "音量アップ!")
+                return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }
