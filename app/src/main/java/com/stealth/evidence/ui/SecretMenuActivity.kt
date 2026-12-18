@@ -41,6 +41,16 @@ class SecretMenuActivity : AppCompatActivity() {
     private var isServerRunning = false
     private val httpClient = OkHttpClient()
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            statusText.text = "VOLUME_DOWN detected"
+            sendNotify()
+            Toast.makeText(this, "VOLUME_DOWN dispatched", Toast.LENGTH_SHORT).show();
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             sendNotify();
