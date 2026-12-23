@@ -20,6 +20,8 @@ import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -28,6 +30,7 @@ import kotlin.system.exitProcess
 
 class EmbeddedServer(private val appContext: Context) {
     private var server: NettyApplicationEngine? = null
+    @Volatile private var running = false
     private val TAG = "EmbeddedServer"
 
     private fun expectedToken(): String {
@@ -43,12 +46,28 @@ class EmbeddedServer(private val appContext: Context) {
         if (authHeader != null && authHeader.startsWith("Basic ")) {
             if (authHeader.removePrefix("Basic ").trim() == expected) return true
         }
-        if (authParam != null && authParam == expected) return true
+        if (authParam != null && (authParam == expected || authParam.replace(' ', '+') == expected)) return true
         return false
+    }
+
+    private fun buildSessionsJson(sessions: List<VaultManager.Session>): JSONArray {
+        val arr = JSONArray()
+        val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        for (s in sessions) {
+            val date = df.format(Date(s.segments.firstOrNull()?.lastModified() ?: 0L))
+            arr.put(JSONObject().apply {
+                put("id", s.id)
+                put("segments", s.segments.size)
+                put("size", s.totalSize)
+                put("date", date)
+            })
+        }
+        return arr
     }
 
     fun start() {
         try {
+            running = true
             server = embeddedServer(Netty, port = 8080, host = "0.0.0.0") {
                 routing {
 
@@ -76,16 +95,22 @@ class EmbeddedServer(private val appContext: Context) {
                         if (!authed(call.request.header("Authorization"), call.request.queryParameters["auth"])) {
                             call.respondText("Unauthorized", status = HttpStatusCode.Unauthorized); return@get
                         }
+                        val front = Prefs.isFrontCamera(appContext)
                         var w = Prefs.getRecWidth(appContext)
                         var h = Prefs.getRecHeight(appContext)
                         var fps = Prefs.getRecFps(appContext)
                         if (w <= 0 || h <= 0 || fps <= 0) {
-                            val max = CameraCaps.maxCap(appContext, Prefs.isFrontCamera(appContext))
-                            if (max != null) { w = max.width; h = max.height; fps = max.fpsList.maxOrNull() ?: 30 }
+                            val preset = CameraCaps.presetFor(Prefs.getPreset(appContext, front))
+                            w = preset.w; h = preset.h; fps = 30
                         }
                         val seg = Prefs.getSegmentSec(appContext)
-                        val front = Prefs.isFrontCamera(appContext)
-                        val json = "{\"w\":$w,\"h\":$h,\"fps\":$fps,\"segment\":$seg,\"front\":$front}"
+                        val json = JSONObject().apply {
+                            put("w", w)
+                            put("h", h)
+                            put("fps", fps)
+                            put("segment", seg)
+                            put("front", front)
+                        }.toString()
                         call.respondText(json, ContentType.Application.Json)
                     }
 
@@ -98,7 +123,9 @@ class EmbeddedServer(private val appContext: Context) {
                         val h = call.request.queryParameters["h"]?.toIntOrNull()
                         val fps = call.request.queryParameters["fps"]?.toIntOrNull()
                         val seg = call.request.queryParameters["seg"]?.toIntOrNull()
-                        if (w != null && h != null && fps != null) Prefs.setRecConfig(appContext, w, h, fps)
+                        if (w != null && h != null && fps != null && w > 0 && h > 0 && fps > 0) {
+                            Prefs.setRecConfig(appContext, w, h, fps)
+                        }
                         if (seg != null) Prefs.setSegmentSec(appContext, seg)
                         // 録画中なら新セッションで反映
                         sendAction(StealthCameraService.ACTION_APPLY_CONFIG)
@@ -114,13 +141,14 @@ class EmbeddedServer(private val appContext: Context) {
                         val isRec = state == StealthCameraService.RecordState.RECORDING
                         val vaultManager = VaultManager(appContext)
                         val sessions = vaultManager.getSessions()
-                        val jsonList = sessions.joinToString(prefix = "[", postfix = "]") { s ->
-                            val date = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(s.segments.firstOrNull()?.lastModified() ?: 0L))
-                            "{\"id\":\"${s.id}\",\"segments\":${s.segments.size},\"size\":${s.totalSize},\"date\":\"$date\"}"
-                        }
-                        val json = "{\"status\":\"${state.name}\",\"isRecording\":$isRec," +
-                                "\"w\":${StealthCameraService.curW},\"h\":${StealthCameraService.curH},\"fps\":${StealthCameraService.curFps}," +
-                                "\"videos\":$jsonList}"
+                        val json = JSONObject().apply {
+                            put("status", state.name)
+                            put("isRecording", isRec)
+                            put("w", StealthCameraService.curW)
+                            put("h", StealthCameraService.curH)
+                            put("fps", StealthCameraService.curFps)
+                            put("videos", buildSessionsJson(sessions))
+                        }.toString()
                         call.respondText(json, ContentType.Application.Json)
                     }
 
@@ -161,11 +189,7 @@ class EmbeddedServer(private val appContext: Context) {
                         }
                         val vaultManager = VaultManager(appContext)
                         val sessions = vaultManager.getSessions()
-                        val json = sessions.joinToString(prefix = "[", postfix = "]") { s ->
-                            val date = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(s.segments.firstOrNull()?.lastModified() ?: 0L))
-                            "{\"id\":\"${s.id}\",\"segments\":${s.segments.size},\"size\":${s.totalSize},\"date\":\"$date\"}"
-                        }
-                        call.respondText(json, ContentType.Application.Json)
+                        call.respondText(buildSessionsJson(sessions).toString(), ContentType.Application.Json)
                     }
 
                     // --- セッション結合ダウンロード ---
@@ -182,7 +206,8 @@ class EmbeddedServer(private val appContext: Context) {
                         val joined = vaultManager.joinSession(id, pw)
                         if (joined == null) { call.respondText("Join failed", status = HttpStatusCode.InternalServerError); return@get }
 
-                        call.response.header("Content-Disposition", "attachment; filename=\"$id.mp4\"")
+                        val safeName = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        call.response.header("Content-Disposition", "attachment; filename=\"$safeName.mp4\"")
                         call.respondOutputStream(ContentType.parse("video/mp4")) {
                             try { joined.inputStream().use { it.copyTo(this) } }
                             finally { if (joined.exists()) joined.delete() }
@@ -205,7 +230,8 @@ class EmbeddedServer(private val appContext: Context) {
                         val dec = vaultManager.decryptSegment(target, pw)
                         if (dec == null) { call.respondText("Decrypt failed", status = HttpStatusCode.InternalServerError); return@get }
 
-                        call.response.header("Content-Disposition", "attachment; filename=\"${fileName.replace(".dat", ".mp4")}\"")
+                        val safeName = fileName.removeSuffix(".dat").replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        call.response.header("Content-Disposition", "attachment; filename=\"$safeName.mp4\"")
                         call.respondOutputStream(ContentType.parse("video/mp4")) {
                             try { dec.inputStream().use { it.copyTo(this) } }
                             finally { if (dec.exists()) dec.delete() }
@@ -218,8 +244,13 @@ class EmbeddedServer(private val appContext: Context) {
                             call.respondText("Unauthorized", status = HttpStatusCode.Unauthorized); return@get
                         }
                         call.respondText("Wiping all Vault data.")
-                        VaultManager(appContext).executeSelfDestruct()
-                        Thread { Thread.sleep(800); exitProcess(0) }.start()
+                        Thread {
+                            try { appContext.stopService(Intent(appContext, StealthCameraService::class.java)) } catch (_: Exception) {}
+                            try { Thread.sleep(300) } catch (_: InterruptedException) {}
+                            VaultManager(appContext).executeSelfDestruct()
+                            try { Thread.sleep(500) } catch (_: InterruptedException) {}
+                            exitProcess(0)
+                        }.start()
                     }
 
                     // --- MJPEGストリーミング(低負荷: 約15fps) ---
@@ -231,7 +262,7 @@ class EmbeddedServer(private val appContext: Context) {
                         call.respondOutputStream(ContentType.parse("multipart/x-mixed-replace; boundary=--BoundaryString")) {
                             val out: OutputStream = this
                             try {
-                                while (true) {
+                                while (running) {
                                     val jpeg = StealthCameraService.latestJpeg
                                     if (jpeg != null) {
                                         out.write("--BoundaryString\r\n".toByteArray())
@@ -244,7 +275,7 @@ class EmbeddedServer(private val appContext: Context) {
                                     Thread.sleep(66)
                                 }
                             } catch (e: Exception) {
-                                // 接続切断
+                                // 接続切断または停止
                             }
                         }
                     }
@@ -253,6 +284,7 @@ class EmbeddedServer(private val appContext: Context) {
             server?.start(wait = false)
             Log.d(TAG, "Ktor Server started on 0.0.0.0:8080")
         } catch (e: Exception) {
+            running = false
             Log.e(TAG, "Failed to start server: ${e.message}", e)
         }
     }
@@ -279,6 +311,7 @@ class EmbeddedServer(private val appContext: Context) {
     }
 
     fun stop() {
+        running = false
         server?.stop(1000, 2000)
     }
 }
