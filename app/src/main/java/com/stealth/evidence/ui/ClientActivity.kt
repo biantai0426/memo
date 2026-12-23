@@ -30,7 +30,9 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.URLEncoder
 import java.util.Collections
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,8 +51,8 @@ class ClientActivity : AppCompatActivity() {
 
     private val httpClient = OkHttpClient()
     private var targetUrl = "http://127.0.0.1:8080"
-
-    private val prefs by lazy { getSharedPreferences("stealth_client_prefs", Context.MODE_PRIVATE) }
+    private var scanPool: ExecutorService? = null
+    private val scanCancelled = AtomicBoolean(false)
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,13 +94,14 @@ class ClientActivity : AppCompatActivity() {
         sendNotificationButton.setOnClickListener { sendServerRequest("$targetUrl/notify", "カモフラージュ通知を送信") }
         downloadVideoButton.setOnClickListener { fetchSessionList() }
 
-        autoScanServer()
+        val savedIp = Prefs.getIpAddress(this)
+        if (!savedIp.isNullOrEmpty()) setTargetIp(savedIp) else autoScanServer()
     }
 
     // --- 認証 ---
     private fun authToken(): String {
-        val u = prefs.getString("cli_user", "") ?: ""
-        val p = prefs.getString("cli_pass", "") ?: ""
+        val u = Prefs.getClientUser(this)
+        val p = Prefs.getClientPass(this)
         if (u.isEmpty() && p.isEmpty()) return ""
         return Base64.encodeToString("$u:$p".toByteArray(), Base64.NO_WRAP)
     }
@@ -111,7 +114,7 @@ class ClientActivity : AppCompatActivity() {
     private fun withAuth(url: String): String {
         val t = authToken()
         if (t.isEmpty()) return url
-        return url + (if (url.contains("?")) "&" else "?") + "auth=" + t
+        return url + (if (url.contains("?")) "&" else "?") + "auth=" + URLEncoder.encode(t, "UTF-8")
     }
 
     private fun reloadStream() {
@@ -125,16 +128,17 @@ class ClientActivity : AppCompatActivity() {
 
     // --- IP / 認証情報の設定 ---
     private fun showIpConfigDialog() {
+        if (isFinishing || isDestroyed) return
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
         val ipInput = EditText(this).apply {
             hint = "例: 192.168.43.1"
             setText(targetUrl.replace("http://", "").replace(":8080", ""))
         }
-        val userInput = EditText(this).apply { hint = "ユーザーID"; setText(prefs.getString("cli_user", "")) }
+        val userInput = EditText(this).apply { hint = "ユーザーID"; setText(Prefs.getClientUser(this@ClientActivity)) }
         val passInput = EditText(this).apply {
             hint = "パスワード"
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString("cli_pass", ""))
+            setText(Prefs.getClientPass(this@ClientActivity))
         }
         container.addView(TextView(this).apply { text = "接続先IP" }); container.addView(ipInput)
         container.addView(TextView(this).apply { text = "ユーザーID" }); container.addView(userInput)
@@ -144,8 +148,7 @@ class ClientActivity : AppCompatActivity() {
             .setTitle("接続設定")
             .setView(container)
             .setPositiveButton("接続") { _, _ ->
-                prefs.edit().putString("cli_user", userInput.text.toString())
-                    .putString("cli_pass", passInput.text.toString()).apply()
+                Prefs.setClientAuth(this, userInput.text.toString(), passInput.text.toString())
                 val ip = ipInput.text.toString().trim()
                 if (ip.isNotEmpty()) setTargetIp(ip)
             }
@@ -157,13 +160,15 @@ class ClientActivity : AppCompatActivity() {
     private fun setTargetIp(ip: String) {
         targetUrl = "http://$ip:8080"
         tvTargetIp.text = "接続先: $ip"
-        prefs.edit().putString("last_ip", ip).apply()
+        Prefs.setIpAddress(this, ip)
         sendServerRequest("$targetUrl/", "接続テスト: $ip")
         if (previewToggleSwitch.isChecked) reloadStream()
     }
 
     // --- /24サブネット並列スキャン ---
     private fun autoScanServer() {
+        scanPool?.shutdownNow()
+        scanCancelled.set(false)
         tvTargetIp.text = "スキャン中..."
         val base = localSubnetBase()
         val candidates = mutableListOf<String>()
@@ -171,6 +176,7 @@ class ClientActivity : AppCompatActivity() {
         else candidates.addAll(listOf("192.168.43.1", "192.168.49.1", "127.0.0.1"))
 
         val pool = Executors.newFixedThreadPool(50)
+        scanPool = pool
         val done = AtomicBoolean(false)
         val client = OkHttpClient.Builder()
             .connectTimeout(500, TimeUnit.MILLISECONDS)
@@ -178,12 +184,16 @@ class ClientActivity : AppCompatActivity() {
 
         for (ip in candidates) {
             pool.execute {
-                if (done.get()) return@execute
+                if (done.get() || scanCancelled.get()) return@execute
                 try {
                     val r = client.newCall(req("http://$ip:8080/")).execute()
                     // 200(認証通過) または 401(サーバーは居る) で発見扱い
                     if (r.isSuccessful || r.code == 401) {
-                        if (done.compareAndSet(false, true)) runOnUiThread { setTargetIp(ip) }
+                        if (done.compareAndSet(false, true)) {
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) setTargetIp(ip)
+                            }
+                        }
                     }
                     r.close()
                 } catch (e: Exception) { /* 次へ */ }
@@ -191,8 +201,11 @@ class ClientActivity : AppCompatActivity() {
         }
         pool.shutdown()
         Thread {
-            pool.awaitTermination(20, TimeUnit.SECONDS)
-            if (!done.get()) runOnUiThread {
+            try {
+                pool.awaitTermination(20, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {}
+            if (!done.get() && !scanCancelled.get()) runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 tvTargetIp.text = "未接続"
                 Toast.makeText(this, "サーバーが見つかりません。手動で入力してください。", Toast.LENGTH_LONG).show()
                 showIpConfigDialog()
@@ -219,14 +232,23 @@ class ClientActivity : AppCompatActivity() {
     private fun sendServerRequest(url: String, successMessage: String) {
         httpClient.newCall(req(url)).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { Toast.makeText(this@ClientActivity, "通信失敗: ${e.message}", Toast.LENGTH_SHORT).show() }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this@ClientActivity, "通信失敗: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
             override fun onResponse(call: Call, response: Response) {
                 val code = response.code
+                val ok = response.isSuccessful
                 response.close()
                 runOnUiThread {
-                    if (code == 401) Toast.makeText(this@ClientActivity, "認証エラー: ID/パスを確認", Toast.LENGTH_SHORT).show()
-                    else Toast.makeText(this@ClientActivity, successMessage, Toast.LENGTH_SHORT).show()
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    when {
+                        code == 401 -> Toast.makeText(this@ClientActivity, "認証エラー: ID/パスを確認", Toast.LENGTH_SHORT).show()
+                        ok -> Toast.makeText(this@ClientActivity, successMessage, Toast.LENGTH_SHORT).show()
+                        else -> Toast.makeText(this@ClientActivity, "エラー (HTTP $code)", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         })
@@ -236,11 +258,22 @@ class ClientActivity : AppCompatActivity() {
     private fun showConfigDialog() {
         httpClient.newCall(req("$targetUrl/caps")).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { Toast.makeText(this@ClientActivity, "設定取得失敗", Toast.LENGTH_SHORT).show() }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) Toast.makeText(this@ClientActivity, "設定取得失敗", Toast.LENGTH_SHORT).show()
+                }
             }
             override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string() ?: "[]"; response.close()
-                runOnUiThread { buildConfigDialog(body) }
+                val code = response.code
+                val body = response.body?.string() ?: "[]"
+                response.close()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (code == 401) {
+                        Toast.makeText(this@ClientActivity, "認証エラー: ID/パスを確認", Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
+                    buildConfigDialog(body)
+                }
             }
         })
     }
@@ -248,6 +281,7 @@ class ClientActivity : AppCompatActivity() {
     private data class Cap(val w: Int, val h: Int, val fps: List<Int>)
 
     private fun buildConfigDialog(capsJson: String) {
+        if (isFinishing || isDestroyed) return
         val caps = mutableListOf<Cap>()
         try {
             val arr = JSONArray(capsJson)
@@ -297,11 +331,20 @@ class ClientActivity : AppCompatActivity() {
     private fun fetchSessionList() {
         httpClient.newCall(req("$targetUrl/sessions")).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { Toast.makeText(this@ClientActivity, "一覧取得失敗: ${e.message}", Toast.LENGTH_SHORT).show() }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) Toast.makeText(this@ClientActivity, "一覧取得失敗: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
             }
             override fun onResponse(call: Call, response: Response) {
-                val jsonStr = response.body?.string() ?: ""; response.close()
+                val code = response.code
+                val jsonStr = response.body?.string() ?: ""
+                response.close()
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (code == 401) {
+                        Toast.makeText(this@ClientActivity, "認証エラー: ID/パスを確認", Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
                     try {
                         val arr = JSONArray(jsonStr)
                         if (arr.length() == 0) { Toast.makeText(this@ClientActivity, "録画はありません", Toast.LENGTH_SHORT).show(); return@runOnUiThread }
@@ -334,6 +377,8 @@ class ClientActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        scanCancelled.set(true)
+        scanPool?.shutdownNow()
         webView.destroy()
     }
 }

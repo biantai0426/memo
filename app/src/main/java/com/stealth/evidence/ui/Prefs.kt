@@ -38,6 +38,9 @@ object Prefs {
     fun setRecConfig(ctx: Context, w: Int, h: Int, fps: Int) {
         sp(ctx).edit().putInt(KEY_REC_W, w).putInt(KEY_REC_H, h).putInt(KEY_REC_FPS, fps).apply()
     }
+    fun clearRecConfig(ctx: Context) {
+        sp(ctx).edit().remove(KEY_REC_W).remove(KEY_REC_H).remove(KEY_REC_FPS).apply()
+    }
 
     // --- 画質プリセット(内/外カメ別。4k / 1080p / 720p。デフォルト720p) ---
     fun getPreset(ctx: Context, front: Boolean): String =
@@ -78,15 +81,36 @@ object Prefs {
 
     // --- 秘密コード (初期値 9999、変更可) ---
     private const val KEY_LAST_IP = "last_client_ip"
+    private const val CLIENT_PREFS_FILE = "stealth_client_prefs"
 
     fun getSecretCode(ctx: Context): String = sp(ctx).getString(KEY_SECRET_CODE, "9999") ?: "9999"
     fun setSecretCode(ctx: Context, code: String) {
         sp(ctx).edit().putString(KEY_SECRET_CODE, code).apply()
     }
 
-    // --- 接続先 IP (ClientCamo/Client 共通) ---
-    fun getIpAddress(ctx: Context): String? = sp(ctx).getString(KEY_LAST_IP, null)
+    // --- 接続先 IP (ClientCamo/Client/SecretMenu 共通。旧キーからのフォールバック対応) ---
+    fun getIpAddress(ctx: Context): String? {
+        val saved = sp(ctx).getString(KEY_LAST_IP, null)
+        if (!saved.isNullOrEmpty()) return saved
+        val legacy = ctx.getSharedPreferences(CLIENT_PREFS_FILE, Context.MODE_PRIVATE)
+        val migrated = legacy.getString("last_connected_ip", null)?.takeIf { it.isNotEmpty() }
+            ?: legacy.getString("last_ip", null)?.takeIf { it.isNotEmpty() }
+        if (migrated != null) setIpAddress(ctx, migrated)
+        return migrated
+    }
     fun setIpAddress(ctx: Context, ip: String) {
         sp(ctx).edit().putString(KEY_LAST_IP, ip).apply()
+    }
+
+    // --- クライアント側認証情報 (Client/ClientCamo/SecretMenu 共通) ---
+    fun getClientUser(ctx: Context): String =
+        ctx.getSharedPreferences(CLIENT_PREFS_FILE, Context.MODE_PRIVATE).getString("cli_user", "") ?: ""
+    fun getClientPass(ctx: Context): String =
+        ctx.getSharedPreferences(CLIENT_PREFS_FILE, Context.MODE_PRIVATE).getString("cli_pass", "") ?: ""
+    fun setClientAuth(ctx: Context, user: String, pass: String) {
+        ctx.getSharedPreferences(CLIENT_PREFS_FILE, Context.MODE_PRIVATE).edit()
+            .putString("cli_user", user)
+            .putString("cli_pass", pass)
+            .apply()
     }
 }

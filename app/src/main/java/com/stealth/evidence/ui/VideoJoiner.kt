@@ -41,24 +41,27 @@ object VideoJoiner {
             val stepByOut = HashMap<Int, Long>() // 出力トラック番号 -> 1サンプルの長さ(us)
             run {
                 val ex = MediaExtractor()
-                ex.setDataSource(inputs[0].absolutePath)
-                for (i in 0 until ex.trackCount) {
-                    val fmt = ex.getTrackFormat(i)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("video/") && videoOutTrack < 0) {
-                        videoOutTrack = muxer.addTrack(fmt)
-                        val fps = if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE))
-                            fmt.getInteger(MediaFormat.KEY_FRAME_RATE) else 30
-                        stepByOut[videoOutTrack] = 1_000_000L / (if (fps > 0) fps else 30)
-                    } else if (mime.startsWith("audio/") && audioOutTrack < 0) {
-                        audioOutTrack = muxer.addTrack(fmt)
-                        val sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE))
-                            fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
-                        // AACは1フレーム=1024サンプル
-                        stepByOut[audioOutTrack] = 1_024L * 1_000_000L / (if (sr > 0) sr else 48000)
+                try {
+                    ex.setDataSource(inputs[0].absolutePath)
+                    for (i in 0 until ex.trackCount) {
+                        val fmt = ex.getTrackFormat(i)
+                        val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                        if (mime.startsWith("video/") && videoOutTrack < 0) {
+                            videoOutTrack = muxer.addTrack(fmt)
+                            val fps = if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE))
+                                fmt.getInteger(MediaFormat.KEY_FRAME_RATE) else 30
+                            stepByOut[videoOutTrack] = 1_000_000L / (if (fps > 0) fps else 30)
+                        } else if (mime.startsWith("audio/") && audioOutTrack < 0) {
+                            audioOutTrack = muxer.addTrack(fmt)
+                            val sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE))
+                                fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+                            // AACは1フレーム=1024サンプル
+                            stepByOut[audioOutTrack] = 1_024L * 1_000_000L / (if (sr > 0) sr else 48000)
+                        }
                     }
+                } finally {
+                    try { ex.release() } catch (_: Exception) {}
                 }
-                ex.release()
             }
             if (videoOutTrack < 0 && audioOutTrack < 0) return false
 
@@ -68,65 +71,72 @@ object VideoJoiner {
             val buffer = ByteBuffer.allocate(MAX_SAMPLE)
             val info = MediaCodec.BufferInfo()
 
-            // 出力トラックごとに、次セグメントを置き始めるオフセット(us)を独立して持つ。
+            // 出力トラックごとに、次セグメントを置き始めるオフセット(us)と最終出力PTSを独立して持つ。
             // 共通オフセットにすると、音声の方が少し長い分だけ映像が前へずれて
             // 継ぎ目に映像ギャップ/音ズレが出る(これが「10秒で止まる」原因だった)。
             val nextOffsetByOut = HashMap<Int, Long>()
+            val globalLastByOut = HashMap<Int, Long>()
 
             for (seg in inputs) {
                 val ex = MediaExtractor()
-                ex.setDataSource(seg.absolutePath)
+                try {
+                    ex.setDataSource(seg.absolutePath)
 
-                val trackMap = HashMap<Int, Int>()
-                for (i in 0 until ex.trackCount) {
-                    val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
-                    when {
-                        mime.startsWith("video/") && videoOutTrack >= 0 -> trackMap[i] = videoOutTrack
-                        mime.startsWith("audio/") && audioOutTrack >= 0 -> trackMap[i] = audioOutTrack
+                    val trackMap = HashMap<Int, Int>()
+                    for (i in 0 until ex.trackCount) {
+                        val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
+                        when {
+                            mime.startsWith("video/") && videoOutTrack >= 0 -> trackMap[i] = videoOutTrack
+                            mime.startsWith("audio/") && audioOutTrack >= 0 -> trackMap[i] = audioOutTrack
+                        }
                     }
+                    for (t in trackMap.keys) ex.selectTrack(t)
+
+                    // このセグメント内での各出力トラックの先頭サンプル時刻(us)。
+                    // 端末によってセグメントの時刻が0始まりだったり連番だったりするので、
+                    // 「このセグメントの先頭」を基準に正規化することでどちらでも正しく繋がる。
+                    val segFirstByOut = HashMap<Int, Long>()
+                    // このセグメントで各トラックに最後に書いた出力PTS(us)。
+                    val segLastByOut = HashMap<Int, Long>()
+
+                    while (true) {
+                        val srcTrack = ex.sampleTrackIndex
+                        if (srcTrack < 0) break
+                        val outTrack = trackMap[srcTrack]
+                        if (outTrack == null) { ex.advance(); continue }
+
+                        buffer.clear()
+                        val size = ex.readSampleData(buffer, 0)
+                        if (size < 0) break
+
+                        val srcTime = ex.sampleTime
+                        val first = segFirstByOut.getOrPut(outTrack) { srcTime }
+                        val baseOffset = nextOffsetByOut[outTrack] ?: 0L
+                        var outPts = baseOffset + (srcTime - first)
+                        val prevGlobal = globalLastByOut[outTrack]
+                        if (prevGlobal != null && outPts <= prevGlobal) outPts = prevGlobal + 1
+
+                        info.offset = 0
+                        info.size = size
+                        info.presentationTimeUs = outPts
+                        info.flags = extractorToCodecFlags(ex.sampleFlags)
+                        muxer.writeSampleData(outTrack, buffer, info)
+
+                        segLastByOut[outTrack] = outPts
+                        globalLastByOut[outTrack] = outPts
+                        ex.advance()
+                    }
+
+                    // 各トラックの次オフセット = このセグメントで最後に書いたPTS + そのトラックの1サンプル長。
+                    // トラックごとに独立して進めるので、映像と音声がずれない。
+                    for (ot in trackMap.values.toSet()) {
+                        val last = segLastByOut[ot] ?: continue
+                        val step = stepByOut[ot] ?: 33_000L
+                        nextOffsetByOut[ot] = last + step
+                    }
+                } finally {
+                    try { ex.release() } catch (_: Exception) {}
                 }
-                for (t in trackMap.keys) ex.selectTrack(t)
-
-                // このセグメント内での各出力トラックの先頭サンプル時刻(us)。
-                // 端末によってセグメントの時刻が0始まりだったり連番だったりするので、
-                // 「このセグメントの先頭」を基準に正規化することでどちらでも正しく繋がる。
-                val segFirstByOut = HashMap<Int, Long>()
-                // このセグメントで各トラックに最後に書いた出力PTS(us)。
-                val segLastByOut = HashMap<Int, Long>()
-
-                while (true) {
-                    val srcTrack = ex.sampleTrackIndex
-                    if (srcTrack < 0) break
-                    val outTrack = trackMap[srcTrack]
-                    if (outTrack == null) { ex.advance(); continue }
-
-                    buffer.clear()
-                    val size = ex.readSampleData(buffer, 0)
-                    if (size < 0) break
-
-                    val srcTime = ex.sampleTime
-                    val first = segFirstByOut.getOrPut(outTrack) { srcTime }
-                    val baseOffset = nextOffsetByOut[outTrack] ?: 0L
-                    val outPts = baseOffset + (srcTime - first)
-
-                    info.offset = 0
-                    info.size = size
-                    info.presentationTimeUs = outPts
-                    info.flags = extractorToCodecFlags(ex.sampleFlags)
-                    muxer.writeSampleData(outTrack, buffer, info)
-
-                    segLastByOut[outTrack] = outPts
-                    ex.advance()
-                }
-
-                // 各トラックの次オフセット = このセグメントで最後に書いたPTS + そのトラックの1サンプル長。
-                // トラックごとに独立して進めるので、映像と音声がずれない。
-                for (ot in trackMap.values.toSet()) {
-                    val last = segLastByOut[ot] ?: continue
-                    val step = stepByOut[ot] ?: 33_000L
-                    nextOffsetByOut[ot] = last + step
-                }
-                ex.release()
             }
             return true
         } catch (e: Exception) {
@@ -161,17 +171,20 @@ object VideoJoiner {
             var audioOutTrack = -1
             run {
                 val ex = MediaExtractor()
-                ex.setDataSource(input.absolutePath)
-                for (i in 0 until ex.trackCount) {
-                    val fmt = ex.getTrackFormat(i)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("video/") && videoOutTrack < 0) {
-                        videoOutTrack = muxer.addTrack(fmt)
-                    } else if (mime.startsWith("audio/") && audioOutTrack < 0) {
-                        audioOutTrack = muxer.addTrack(fmt)
+                try {
+                    ex.setDataSource(input.absolutePath)
+                    for (i in 0 until ex.trackCount) {
+                        val fmt = ex.getTrackFormat(i)
+                        val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                        if (mime.startsWith("video/") && videoOutTrack < 0) {
+                            videoOutTrack = muxer.addTrack(fmt)
+                        } else if (mime.startsWith("audio/") && audioOutTrack < 0) {
+                            audioOutTrack = muxer.addTrack(fmt)
+                        }
                     }
+                } finally {
+                    try { ex.release() } catch (_: Exception) {}
                 }
-                ex.release()
             }
             if (videoOutTrack < 0 && audioOutTrack < 0) return false
 
@@ -182,44 +195,47 @@ object VideoJoiner {
             val info = MediaCodec.BufferInfo()
 
             val ex = MediaExtractor()
-            ex.setDataSource(input.absolutePath)
-            val trackMap = HashMap<Int, Int>()
-            for (i in 0 until ex.trackCount) {
-                val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
-                when {
-                    mime.startsWith("video/") && videoOutTrack >= 0 -> trackMap[i] = videoOutTrack
-                    mime.startsWith("audio/") && audioOutTrack >= 0 -> trackMap[i] = audioOutTrack
+            try {
+                ex.setDataSource(input.absolutePath)
+                val trackMap = HashMap<Int, Int>()
+                for (i in 0 until ex.trackCount) {
+                    val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
+                    when {
+                        mime.startsWith("video/") && videoOutTrack >= 0 -> trackMap[i] = videoOutTrack
+                        mime.startsWith("audio/") && audioOutTrack >= 0 -> trackMap[i] = audioOutTrack
+                    }
                 }
+                for (t in trackMap.keys) ex.selectTrack(t)
+
+                val firstByOut = HashMap<Int, Long>()
+                val lastByOut = HashMap<Int, Long>()
+                while (true) {
+                    val srcTrack = ex.sampleTrackIndex
+                    if (srcTrack < 0) break
+                    val outTrack = trackMap[srcTrack]
+                    if (outTrack == null) { ex.advance(); continue }
+
+                    buffer.clear()
+                    val size = ex.readSampleData(buffer, 0)
+                    if (size < 0) break
+
+                    val srcTime = ex.sampleTime
+                    val first = firstByOut.getOrPut(outTrack) { srcTime }
+                    var pts = srcTime - first
+                    val last = lastByOut[outTrack]
+                    if (last != null && pts <= last) pts = last + 1 // 単調性の保険
+
+                    info.offset = 0
+                    info.size = size
+                    info.presentationTimeUs = pts
+                    info.flags = extractorToCodecFlags(ex.sampleFlags)
+                    muxer.writeSampleData(outTrack, buffer, info)
+                    lastByOut[outTrack] = pts
+                    ex.advance()
+                }
+            } finally {
+                try { ex.release() } catch (_: Exception) {}
             }
-            for (t in trackMap.keys) ex.selectTrack(t)
-
-            val firstByOut = HashMap<Int, Long>()
-            val lastByOut = HashMap<Int, Long>()
-            while (true) {
-                val srcTrack = ex.sampleTrackIndex
-                if (srcTrack < 0) break
-                val outTrack = trackMap[srcTrack]
-                if (outTrack == null) { ex.advance(); continue }
-
-                buffer.clear()
-                val size = ex.readSampleData(buffer, 0)
-                if (size < 0) break
-
-                val srcTime = ex.sampleTime
-                val first = firstByOut.getOrPut(outTrack) { srcTime }
-                var pts = srcTime - first
-                val last = lastByOut[outTrack]
-                if (last != null && pts <= last) pts = last + 1 // 単調性の保険
-
-                info.offset = 0
-                info.size = size
-                info.presentationTimeUs = pts
-                info.flags = extractorToCodecFlags(ex.sampleFlags)
-                muxer.writeSampleData(outTrack, buffer, info)
-                lastByOut[outTrack] = pts
-                ex.advance()
-            }
-            ex.release()
             return true
         } catch (e: Exception) {
             Log.e(TAG, "repair failed", e)

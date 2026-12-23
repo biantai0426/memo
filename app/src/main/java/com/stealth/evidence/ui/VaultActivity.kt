@@ -64,6 +64,7 @@ class VaultActivity : AppCompatActivity() {
 
     // 復号パスワード(録画時と同じ。サービスが保持していればそれを使う)
     private var vaultPassword: String? = null
+    private var isDecrypting = false
 
     // 端末から動画を選んで修復する
     private val pickVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -166,13 +167,22 @@ class VaultActivity : AppCompatActivity() {
 
     // ---------- 再生 ----------
     private fun playSession(session: VaultManager.Session) {
+        if (isDecrypting) return
         ensurePassword { pw ->
+            if (isDecrypting) return@ensurePassword
+            isDecrypting = true
             Toast.makeText(this, "復号中...", Toast.LENGTH_SHORT).show()
             Thread {
                 // セグメントは繋がず、個別に復号してプレイリストで連続再生する
                 val parts = vaultManager.decryptSessionSegments(session.id, pw)
                 runOnUiThread {
+                    isDecrypting = false
+                    if (isFinishing || isDestroyed) {
+                        parts.forEach { if (it.exists()) it.delete() }
+                        return@runOnUiThread
+                    }
                     if (parts.isEmpty()) {
+                        if (vaultPassword == pw) vaultPassword = null
                         Toast.makeText(this, "復号に失敗しました（パスワード違い？）", Toast.LENGTH_SHORT).show()
                         return@runOnUiThread
                     }
@@ -183,6 +193,7 @@ class VaultActivity : AppCompatActivity() {
     }
 
     private fun startPlayer(files: List<File>) {
+        closeVideoPlayer()
         currentPlaybackFiles = files
         playerContainer.visibility = View.VISIBLE
 
@@ -324,6 +335,8 @@ class VaultActivity : AppCompatActivity() {
                     if (joined.exists()) joined.delete()
                 }
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (ok == 0 && fail > 0 && vaultPassword == pw) vaultPassword = null
                     val where = if (tree == null) "ダウンロード/Memo" else friendlyTree(tree)
                     Toast.makeText(this,
                         "書き出し完了: 成功 $ok 件" + (if (fail > 0) " / 失敗 $fail 件" else "") + "\n保存先: $where",

@@ -44,6 +44,7 @@ class StealthCameraService : Service() {
 
         @Volatile var latestJpeg: ByteArray? = null
         @Volatile var currentRecordState: RecordState = RecordState.IDLE
+        @Volatile var isServiceRunning: Boolean = false
 
         /** 暗号化パスワード。スタンバイ開始時に受け取りメモリ保持。端末には保存しない。 */
         @Volatile var encryptionPassword: String? = null
@@ -99,18 +100,48 @@ class StealthCameraService : Service() {
                     webServer = EmbeddedServer(applicationContext)
                     webServer?.start()
                 }
+                isServiceRunning = true
             }
             ACTION_START_RECORDING -> startRecording()
             ACTION_STOP_RECORDING -> stopRecording()
             ACTION_SWITCH_CAMERA -> switchCamera()
-            ACTION_APPLY_CONFIG -> applyConfigChange()
+            ACTION_APPLY_CONFIG -> {
+                if (webServer == null && cameraDevice == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                applyConfigChange()
+            }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        isServiceRunning = false
+        stopPreviewSnapshots()
+        if (currentRecordState == RecordState.RECORDING || currentRecordState == RecordState.STARTING) {
+            try { captureSession?.stopRepeating() } catch (_: Exception) {}
+            val last = currentPlainFile
+            try {
+                if (currentRecordState == RecordState.RECORDING) mediaRecorder?.stop()
+                else last?.delete()
+            } catch (e: RuntimeException) {
+                Log.e(TAG, "recorder.stop failed in onDestroy", e)
+                last?.delete()
+            }
+            releaseRecorder()
+            if (last != null && last.exists() && last.length() > 0L) encryptAndRemove(last)
+            else last?.delete()
+            currentPlainFile = null
+            nextArmedFile = null
+        } else {
+            releaseRecorder()
+        }
+        currentRecordState = RecordState.IDLE
+        latestJpeg = null
         webServer?.stop()
+        webServer = null
         closeCamera()
         stopBackgroundThread()
         encryptExecutor.shutdown()
@@ -158,6 +189,7 @@ class StealthCameraService : Service() {
         if (currentRecordState != RecordState.IDLE) return
         isFrontCamera = !isFrontCamera
         Prefs.setFrontCamera(applicationContext, isFrontCamera)
+        Prefs.clearRecConfig(applicationContext)
         closeCamera()
         openCamera(isFrontCamera)
     }
@@ -172,7 +204,11 @@ class StealthCameraService : Service() {
     }
 
     private fun resolveConfig(): Triple<Int, Int, Int> {
-        // 内/外カメ別のプリセット(4k/1080p/720p)。fpsは30固定。
+        // リモコン(/setconfig)で明示指定されていれば優先。未設定(-1)なら内/外カメ別プリセット(30fps)。
+        val w = Prefs.getRecWidth(applicationContext)
+        val h = Prefs.getRecHeight(applicationContext)
+        val fps = Prefs.getRecFps(applicationContext)
+        if (w > 0 && h > 0 && fps > 0) return Triple(w, h, fps)
         val preset = CameraCaps.presetFor(Prefs.getPreset(applicationContext, isFrontCamera))
         return Triple(preset.w, preset.h, 30)
     }
@@ -222,9 +258,10 @@ class StealthCameraService : Service() {
 
             var prepared = false
             for ((w, h, fps) in candidates) {
+                var rec: MediaRecorder? = null
                 try {
                     val bitrate = (w.toLong() * h * fps * 0.12).toInt().coerceIn(2_000_000, 40_000_000)
-                    val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this)
+                    rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this)
                     else @Suppress("DEPRECATION") MediaRecorder()
                     rec.setAudioSource(MediaRecorder.AudioSource.MIC)
                     rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
@@ -242,7 +279,6 @@ class StealthCameraService : Service() {
                     rec.prepare()
                     mediaRecorder = rec
                     curW = w; curH = h; curFps = fps
-                    Prefs.setRecConfig(applicationContext, w, h, fps) // 成功した設定を保存
                     if (w != resolved.first || h != resolved.second) {
                         Log.w(TAG, "fell back to ${w}x${h}@${fps} (wanted ${resolved.first}x${resolved.second})")
                     }
@@ -250,13 +286,14 @@ class StealthCameraService : Service() {
                     break
                 } catch (e: Exception) {
                     Log.e(TAG, "recorder config failed ${w}x${h}@${fps}", e)
-                    try { mediaRecorder?.reset() } catch (_: Exception) {}
-                    try { mediaRecorder?.release() } catch (_: Exception) {}
+                    try { rec?.reset() } catch (_: Exception) {}
+                    try { rec?.release() } catch (_: Exception) {}
                     mediaRecorder = null
                 }
             }
 
             if (!prepared) {
+                if (first.exists()) first.delete()
                 currentPlainFile = null
                 currentRecordState = RecordState.IDLE
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -271,6 +308,7 @@ class StealthCameraService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to startRecording", e)
             releaseRecorder()
+            currentPlainFile?.let { if (it.exists()) it.delete() }
             currentPlainFile = null
             currentRecordState = RecordState.IDLE
             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -456,16 +494,31 @@ class StealthCameraService : Service() {
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "onConfigured error", e)
+                        if (includeRecording) {
+                            releaseRecorder()
+                            currentPlainFile?.let { if (it.exists()) it.delete() }
+                            currentPlainFile = null
+                        }
                         currentRecordState = RecordState.IDLE
                     }
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     Log.e(TAG, "Configure failed")
+                    if (includeRecording) {
+                        releaseRecorder()
+                        currentPlainFile?.let { if (it.exists()) it.delete() }
+                        currentPlainFile = null
+                    }
                     currentRecordState = RecordState.IDLE
                 }
             }, backgroundHandler)
         } catch (e: CameraAccessException) {
             Log.e(TAG, "startCaptureSession error", e)
+            if (includeRecording) {
+                releaseRecorder()
+                currentPlainFile?.let { if (it.exists()) it.delete() }
+                currentPlainFile = null
+            }
             currentRecordState = RecordState.IDLE
         }
     }

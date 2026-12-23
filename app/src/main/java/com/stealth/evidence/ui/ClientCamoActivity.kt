@@ -1,6 +1,7 @@
 package com.stealth.evidence.ui
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -8,8 +9,10 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.text.InputType
@@ -46,7 +49,9 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.URLEncoder
 import java.util.Collections
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -74,13 +79,14 @@ class ClientCamoActivity : AppCompatActivity() {
     private lateinit var btnBatchDownload: LinearLayout
     private lateinit var tvBatchDownloadLabel: TextView
 
-    private val prefs by lazy { getSharedPreferences("stealth_client_prefs", Context.MODE_PRIVATE) }
-    private val PREF_KEY_LAST_IP = "last_connected_ip"
-
     private val httpClient = OkHttpClient()
     private var targetUrl = "http://127.0.0.1:8080"
+    private var hasTargetIp = false
+    private var scanPool: ExecutorService? = null
+    private val scanCancelled = AtomicBoolean(false)
 
     private var isRecording = false
+    private var toggleGraceUntilMs = 0L
     private var isDummyPlaying = false
     private var isPreviewVisible = false
 
@@ -197,7 +203,10 @@ class ClientCamoActivity : AppCompatActivity() {
             else { btnPlayPauseCamo.setImageResource(R.drawable.ic_play_arrow_black); handler.removeCallbacks(progressRunnable) }
         }
         btnPlayPauseCamo.setOnLongClickListener {
-            if (!isRecording) { vibrateFeedback(longArrayOf(0, 50)); sendServerRequest("$targetUrl/start") }
+            val nextRec = !isRecording
+            isRecording = nextRec
+            toggleGraceUntilMs = SystemClock.elapsedRealtime() + 1800L
+            if (nextRec) { vibrateFeedback(longArrayOf(0, 50)); sendServerRequest("$targetUrl/start") }
             else { vibrateFeedback(longArrayOf(0, 50, 100, 50)); sendServerRequest("$targetUrl/stop") }
             true
         }
@@ -209,7 +218,7 @@ class ClientCamoActivity : AppCompatActivity() {
             vibrateFeedback(longArrayOf(0, 50)); sendServerRequest("$targetUrl/notify"); true
         }
 
-        val savedIp = prefs.getString(PREF_KEY_LAST_IP, null)
+        val savedIp = Prefs.getIpAddress(this)
         if (!savedIp.isNullOrEmpty()) setTargetIp(savedIp, showToast = false) else autoScanServer()
 
         statusSyncHandler.post(statusSyncRunnable)
@@ -217,8 +226,8 @@ class ClientCamoActivity : AppCompatActivity() {
 
     // --- 認証 ---
     private fun authToken(): String {
-        val u = prefs.getString("cli_user", "") ?: ""
-        val p = prefs.getString("cli_pass", "") ?: ""
+        val u = Prefs.getClientUser(this)
+        val p = Prefs.getClientPass(this)
         if (u.isEmpty() && p.isEmpty()) return ""
         return Base64.encodeToString("$u:$p".toByteArray(), Base64.NO_WRAP)
     }
@@ -231,7 +240,7 @@ class ClientCamoActivity : AppCompatActivity() {
     private fun withAuth(url: String): String {
         val t = authToken()
         if (t.isEmpty()) return url
-        return url + (if (url.contains("?")) "&" else "?") + "auth=" + t
+        return url + (if (url.contains("?")) "&" else "?") + "auth=" + URLEncoder.encode(t, "UTF-8")
     }
 
     private fun setupBatchActions() {
@@ -257,8 +266,20 @@ class ClientCamoActivity : AppCompatActivity() {
 
     private fun downloadSession(id: String) {
         val url = withAuth("$targetUrl/download_session?id=$id")
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-        startActivity(intent)
+        try {
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val request = DownloadManager.Request(Uri.parse(url))
+                .setTitle("recording_$id.mp4")
+                .setMimeType("video/mp4")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Memo/recording_$id.mp4")
+            val t = authToken()
+            if (t.isNotEmpty()) request.addRequestHeader("Authorization", "Basic $t")
+            dm.enqueue(request)
+        } catch (_: Exception) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            startActivity(intent)
+        }
     }
 
     private fun vibrateFeedback(pattern: LongArray) {
@@ -270,21 +291,26 @@ class ClientCamoActivity : AppCompatActivity() {
     }
 
     private fun fetchServerStatus() {
-        if (targetUrl == "http://127.0.0.1:8080") return
+        if (!hasTargetIp) return
         httpClient.newCall(req("$targetUrl/status")).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777")) }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777"))
+                }
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
-                    val jsonStr = response.body?.string() ?: return
-                    response.close()
+                    val jsonStr = response.use { it.body?.string() } ?: return
                     val o = JSONObject(jsonStr)
                     val status = o.optString("status", "IDLE")
                     val rec = o.optBoolean("isRecording", false)
                     val videos = o.optJSONArray("videos") ?: JSONArray()
                     runOnUiThread {
-                        isRecording = rec
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (SystemClock.elapsedRealtime() >= toggleGraceUntilMs || rec == isRecording) {
+                            isRecording = rec
+                        }
                         when (status) {
                             "RECORDING" -> { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(Color.parseColor("#E53935")); ivModeSong.setColorFilter(Color.parseColor("#666666")); ivModeVideo.setColorFilter(Color.parseColor("#FFFFFF")) }
                             "STARTING", "STOPPING" -> { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(Color.parseColor("#FBC02D")) }
@@ -293,7 +319,10 @@ class ClientCamoActivity : AppCompatActivity() {
                         updateSessionListUI(videos)
                     }
                 } catch (e: Exception) {
-                    runOnUiThread { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777")) }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777"))
+                    }
                 }
             }
         })
@@ -352,10 +381,9 @@ class ClientCamoActivity : AppCompatActivity() {
             override fun onFailure(call: Call, e: IOException) {}
             override fun onResponse(call: Call, response: Response) {
                 try {
-                    val jsonStr = response.body?.string() ?: return
-                    response.close()
+                    val jsonStr = response.use { it.body?.string() } ?: return
                     val entries = JSONObject(jsonStr).getJSONObject("feed").getJSONArray("entry")
-                    trackList.clear()
+                    val parsed = mutableListOf<TrackInfo>()
                     for (i in 0 until entries.length()) {
                         val e = entries.getJSONObject(i)
                         val title = e.getJSONObject("im:name").getString("label")
@@ -363,11 +391,17 @@ class ClientCamoActivity : AppCompatActivity() {
                         val images = e.getJSONArray("im:image")
                         var imageUrl = images.getJSONObject(images.length() - 1).getString("label")
                         imageUrl = imageUrl.replace("170x170", "600x600")
-                        trackList.add(TrackInfo(title, artist, imageUrl))
+                        parsed.add(TrackInfo(title, artist, imageUrl))
                     }
-                    if (trackList.isNotEmpty()) {
-                        currentTrackIndex = 0
-                        runOnUiThread { updateTrackUI(); sessionAdapter?.notifyDataSetChanged() }
+                    if (parsed.isNotEmpty()) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            trackList.clear()
+                            trackList.addAll(parsed)
+                            currentTrackIndex = 0
+                            updateTrackUI()
+                            sessionAdapter?.notifyDataSetChanged()
+                        }
                     }
                 } catch (e: Exception) {}
             }
@@ -388,8 +422,12 @@ class ClientCamoActivity : AppCompatActivity() {
             override fun onFailure(call: Call, e: IOException) {}
             override fun onResponse(call: Call, response: Response) {
                 try {
-                    val bitmap = BitmapFactory.decodeStream(response.body?.byteStream())
-                    if (bitmap != null) runOnUiThread { imgJacket.setImageBitmap(bitmap) }
+                    val bitmap = response.use { it.body?.byteStream()?.let { s -> BitmapFactory.decodeStream(s) } }
+                    if (bitmap != null) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) imgJacket.setImageBitmap(bitmap)
+                        }
+                    }
                 } catch (e: Exception) {}
             }
         })
@@ -405,16 +443,17 @@ class ClientCamoActivity : AppCompatActivity() {
     }
 
     private fun showIpConfigDialog() {
+        if (isFinishing || isDestroyed) return
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0) }
         val ipInput = EditText(this).apply {
             hint = "例: 192.168.43.1"
             setText(targetUrl.replace("http://", "").replace(":8080", ""))
         }
-        val userInput = EditText(this).apply { hint = "ユーザーID"; setText(prefs.getString("cli_user", "")) }
+        val userInput = EditText(this).apply { hint = "ユーザーID"; setText(Prefs.getClientUser(this@ClientCamoActivity)) }
         val passInput = EditText(this).apply {
             hint = "パスワード"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString("cli_pass", ""))
+            setText(Prefs.getClientPass(this@ClientCamoActivity))
         }
         container.addView(TextView(this).apply { text = "接続先IP" }); container.addView(ipInput)
         container.addView(TextView(this).apply { text = "ユーザーID" }); container.addView(userInput)
@@ -424,8 +463,7 @@ class ClientCamoActivity : AppCompatActivity() {
             .setTitle("接続設定")
             .setView(container)
             .setPositiveButton("接続") { _, _ ->
-                prefs.edit().putString("cli_user", userInput.text.toString())
-                    .putString("cli_pass", passInput.text.toString()).apply()
+                Prefs.setClientAuth(this, userInput.text.toString(), passInput.text.toString())
                 val ip = ipInput.text.toString().trim()
                 if (ip.isNotEmpty()) setTargetIp(ip)
             }
@@ -436,19 +474,23 @@ class ClientCamoActivity : AppCompatActivity() {
 
     private fun setTargetIp(ip: String, showToast: Boolean = true) {
         targetUrl = "http://$ip:8080"
+        hasTargetIp = true
         tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#43A047"))
-        prefs.edit().putString(PREF_KEY_LAST_IP, ip).apply()
+        Prefs.setIpAddress(this, ip)
         if (showToast) Toast.makeText(this, "接続先を $ip に設定しました", Toast.LENGTH_SHORT).show()
         if (isPreviewVisible) reloadStream()
     }
 
     private fun autoScanServer() {
+        scanPool?.shutdownNow()
+        scanCancelled.set(false)
         val base = localSubnetBase()
         val candidates = mutableListOf<String>()
         if (base != null) for (i in 1..254) candidates.add("$base$i")
         else candidates.addAll(listOf("192.168.43.1", "192.168.49.1", "127.0.0.1"))
 
         val pool = Executors.newFixedThreadPool(50)
+        scanPool = pool
         val done = AtomicBoolean(false)
         val client = OkHttpClient.Builder()
             .connectTimeout(500, TimeUnit.MILLISECONDS)
@@ -456,11 +498,15 @@ class ClientCamoActivity : AppCompatActivity() {
 
         for (ip in candidates) {
             pool.execute {
-                if (done.get()) return@execute
+                if (done.get() || scanCancelled.get()) return@execute
                 try {
                     val r = client.newCall(req("http://$ip:8080/")).execute()
                     if (r.isSuccessful || r.code == 401) {
-                        if (done.compareAndSet(false, true)) runOnUiThread { setTargetIp(ip) }
+                        if (done.compareAndSet(false, true)) {
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) setTargetIp(ip)
+                            }
+                        }
                     }
                     r.close()
                 } catch (e: Exception) {}
@@ -468,8 +514,13 @@ class ClientCamoActivity : AppCompatActivity() {
         }
         pool.shutdown()
         Thread {
-            pool.awaitTermination(20, TimeUnit.SECONDS)
-            if (!done.get()) runOnUiThread { tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777")) }
+            try {
+                pool.awaitTermination(20, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {}
+            if (!done.get() && !scanCancelled.get()) runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                tvTargetIpCamo.text = "●"; tvTargetIpCamo.setTextColor(android.graphics.Color.parseColor("#777777"))
+            }
         }.start()
     }
 
@@ -500,11 +551,22 @@ class ClientCamoActivity : AppCompatActivity() {
     private fun showConfigDialog() {
         httpClient.newCall(req("$targetUrl/caps")).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { Toast.makeText(this@ClientCamoActivity, "設定取得失敗", Toast.LENGTH_SHORT).show() }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) Toast.makeText(this@ClientCamoActivity, "設定取得失敗", Toast.LENGTH_SHORT).show()
+                }
             }
             override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string() ?: "[]"; response.close()
-                runOnUiThread { buildConfigDialog(body) }
+                val code = response.code
+                val body = response.body?.string() ?: "[]"
+                response.close()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (code == 401) {
+                        Toast.makeText(this@ClientCamoActivity, "認証エラー: ID/パスを確認", Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
+                    buildConfigDialog(body)
+                }
             }
         })
     }
@@ -512,6 +574,7 @@ class ClientCamoActivity : AppCompatActivity() {
     private data class Cap(val w: Int, val h: Int, val fps: List<Int>)
 
     private fun buildConfigDialog(capsJson: String) {
+        if (isFinishing || isDestroyed) return
         val caps = mutableListOf<Cap>()
         try {
             val arr = JSONArray(capsJson)
@@ -559,26 +622,35 @@ class ClientCamoActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && event.action == KeyEvent.ACTION_DOWN) {
-            sendServerRequest("$targetUrl/notify")
-            vibrateFeedback(longArrayOf(0, 50))
-            return true
-        }
-        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP && event.action == KeyEvent.ACTION_DOWN) {
-            if (!isRecording) {
-                vibrateFeedback(longArrayOf(0, 60, 120, 60)) // バイブ2回
-                sendServerRequest("$targetUrl/start")
-            } else {
-                vibrateFeedback(longArrayOf(0, 250)) // バイブ1回（長め）
-                sendServerRequest("$targetUrl/stop")
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                sendServerRequest("$targetUrl/notify")
+                vibrateFeedback(longArrayOf(0, 50))
             }
-            return true
+            if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) return true
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val nextRec = !isRecording
+                isRecording = nextRec
+                toggleGraceUntilMs = SystemClock.elapsedRealtime() + 1800L
+                if (nextRec) {
+                    vibrateFeedback(longArrayOf(0, 60, 120, 60)) // バイブ2回
+                    sendServerRequest("$targetUrl/start")
+                } else {
+                    vibrateFeedback(longArrayOf(0, 250)) // バイブ1回（長め）
+                    sendServerRequest("$targetUrl/stop")
+                }
+            }
+            if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) return true
         }
         return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        scanCancelled.set(true)
+        scanPool?.shutdownNow()
         webViewCamo.destroy()
         handler.removeCallbacks(progressRunnable)
         statusSyncHandler.removeCallbacks(statusSyncRunnable)

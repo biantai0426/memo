@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -38,16 +39,14 @@ class SecretMenuActivity : AppCompatActivity() {
     private lateinit var btnVault: Button
     private lateinit var btnSettings: Button
 
-    private var isServerRunning = false
     private val httpClient = OkHttpClient()
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                sendNotify(msg = "音量ダウン!")
-                return true
-            } else if (event.action == KeyEvent.ACTION_UP) {
-                sendNotify(msg = "音量アップ!")
+                sendNotify(msg = "通知を送信")
+            }
+            if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
                 return true
             }
         }
@@ -62,17 +61,48 @@ class SecretMenuActivity : AppCompatActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    private fun buildNotifyRequest(url: String, isLocalServer: Boolean): Request {
+        val b = Request.Builder().url(url).get()
+        val token = if (isLocalServer) {
+            if (Prefs.authActive(this)) {
+                val u = Prefs.getAuthUser(this)
+                val p = Prefs.getAuthPass(this)
+                Base64.encodeToString("$u:$p".toByteArray(), Base64.NO_WRAP)
+            } else ""
+        } else {
+            val u = Prefs.getClientUser(this)
+            val p = Prefs.getClientPass(this)
+            if (u.isEmpty() && p.isEmpty()) "" else Base64.encodeToString("$u:$p".toByteArray(), Base64.NO_WRAP)
+        }
+        if (token.isNotEmpty()) b.header("Authorization", "Basic $token")
+        return b.build()
+    }
+
     private fun sendNotify(msg: String = "通知を送信") {
-        val ip = if (isServerRunning) "127.0.0.1" else Prefs.getIpAddress(this) ?: getLocalIpAddress()
+        val isLocalServer = StealthCameraService.isServiceRunning
+        val ip = if (isLocalServer) "127.0.0.1" else Prefs.getIpAddress(this) ?: getLocalIpAddress()
         val url = "http://$ip:8080/notify"
-        httpClient.newCall(Request.Builder().url(url).get().build()).enqueue(object : Callback {
+        httpClient.newCall(buildNotifyRequest(url, isLocalServer)).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread { Toast.makeText(this@SecretMenuActivity, "送信失敗 ($url)", Toast.LENGTH_SHORT).show() }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this@SecretMenuActivity, "送信失敗 ($url)", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
             override fun onResponse(call: Call, response: Response) {
-                val displayMsg = "$msg ($ip)"
-                runOnUiThread { Toast.makeText(this@SecretMenuActivity, displayMsg, Toast.LENGTH_LONG).show() }
+                val code = response.code
+                val ok = response.isSuccessful
                 response.close()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val displayMsg = when {
+                        code == 401 -> "認証エラー: ID/パスを確認 ($ip)"
+                        ok -> "$msg ($ip)"
+                        else -> "送信失敗 (HTTP $code)"
+                    }
+                    Toast.makeText(this@SecretMenuActivity, displayMsg, Toast.LENGTH_SHORT).show()
+                }
             }
         })
     }
@@ -87,14 +117,30 @@ class SecretMenuActivity : AppCompatActivity() {
         btnVault = findViewById(R.id.btnVault)
         btnSettings = findViewById(R.id.btnSettings)
 
+        updateServerButtonUi()
+
         btnServerMode.setOnClickListener {
-            if (!isServerRunning) promptPasswordAndStartServer()
+            if (!StealthCameraService.isServiceRunning) promptPasswordAndStartServer()
             else stopServer()
         }
         btnClientMode.setOnClickListener { startActivity(Intent(this, ClientActivity::class.java)) }
         btnClientCamoMode.setOnClickListener { startActivity(Intent(this, ClientCamoActivity::class.java)) }
         btnVault.setOnClickListener { startActivity(Intent(this, VaultActivity::class.java)) }
         btnSettings.setOnClickListener { showSettingsDialog() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateServerButtonUi()
+    }
+
+    private fun updateServerButtonUi() {
+        if (StealthCameraService.isServiceRunning) {
+            val ip = getLocalIpAddress()
+            btnServerMode.text = "■ サーバーモード 停止\n(動作中 IP: $ip)"
+        } else {
+            btnServerMode.text = "サーバーモード 起動\n(現場設置用：カメラと通信待機)"
+        }
     }
 
     // --- サーバー起動(暗号化パスワードを入力して待機) ---
@@ -116,9 +162,9 @@ class SecretMenuActivity : AppCompatActivity() {
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
 
+                StealthCameraService.isServiceRunning = true
                 val ip = getLocalIpAddress()
                 btnServerMode.text = "■ サーバーモード 停止\n(動作中 IP: $ip)"
-                isServerRunning = true
                 Toast.makeText(this, "サーバー起動\n手元の端末から $ip:8080 に接続", Toast.LENGTH_LONG).show()
             }
             .setNegativeButton("キャンセル", null)
@@ -127,8 +173,8 @@ class SecretMenuActivity : AppCompatActivity() {
 
     private fun stopServer() {
         stopService(Intent(this, StealthCameraService::class.java))
-        btnServerMode.text = "サーバーモード 起動\n(現場設置用：カメラと通信待機)"
-        isServerRunning = false
+        StealthCameraService.isServiceRunning = false
+        updateServerButtonUi()
         Toast.makeText(this, "サーバーモードを停止しました。", Toast.LENGTH_SHORT).show()
     }
 
@@ -194,15 +240,18 @@ class SecretMenuActivity : AppCompatActivity() {
             .setPositiveButton("保存") { _, _ ->
                 frontPresets.getOrNull(frontSpinner.selectedItemPosition)?.let { Prefs.setPreset(this, true, it.key) }
                 backPresets.getOrNull(backSpinner.selectedItemPosition)?.let { Prefs.setPreset(this, false, it.key) }
+                Prefs.clearRecConfig(this)
 
                 Prefs.setAuthEnabled(this, authCheck.isChecked)
                 Prefs.setAuth(this, userInput.text.toString().ifEmpty { "admin" }, passInput.text.toString())
                 val code = codeInput.text.toString()
                 if (code.isNotEmpty()) Prefs.setSecretCode(this, code)
 
-                // 録画中なら即反映(新セッション)
-                val intent = Intent(this, StealthCameraService::class.java).apply { action = StealthCameraService.ACTION_APPLY_CONFIG }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
+                // サーバー稼働中のみ反映を通知(未起動時に不要なフォアグラウンド起動をしない)
+                if (StealthCameraService.isServiceRunning) {
+                    val intent = Intent(this, StealthCameraService::class.java).apply { action = StealthCameraService.ACTION_APPLY_CONFIG }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
+                }
 
                 var msg = "設定を保存しました"
                 if (authCheck.isChecked && passInput.text.toString().isEmpty()) msg += "\n※認証パスワードが空のため認証は無効です"
